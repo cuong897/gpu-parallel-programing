@@ -1,0 +1,12 @@
+# build outputs
+build/
+*.so
+*.egg-info/
+__pycache__/
+*.pyc
+
+# local results (test_blasst/sweep/calibrate --json-out, --plot, reference caches)
+*.json
+*.png
+*.csv
+blasst_ref_cache/
