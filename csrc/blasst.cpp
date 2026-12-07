@@ -35,7 +35,7 @@ int decode_splits(int batch, int query_heads, int kv_heads, int length) {
     const int groups = batch * kv_heads;
     const int ratio = query_heads / kv_heads;
     // Small batches need more splits per KV group to fill the GPU.
-    const int split_budget = groups <= 32 ? 1152 : (ratio <= 4 ? 4096 : 2304);
+    const int split_budget = groups <= 32 ? 576 : (ratio <= 4 ? 4096 : 1792);
     const int tiles = ((length + kTile - 1) / kTile) * (kTile / kDecodeTile);
     return std::max(1, std::min((split_budget + groups - 1) / groups,
                                std::min(kMaxSplits, tiles / 8)));
@@ -246,7 +246,7 @@ __device__ __forceinline__ void load_decode_keys(
 }
 
 // One wave handles up to 16 rows. Prefill pairs two waves for its shared vote.
-template<bool Causal, bool Count, int Tile, bool Dense = false>
+template<bool Causal, bool Count, int Tile, bool Dense = false, int GroupRows = 0, int VoteRows = kVoteRows>
 __global__ __launch_bounds__(Causal ? kPrefillRows / kMatrix * kWave : kWave)
 void attention_kernel(Attention args) {
     constexpr int tile_size = Tile;
@@ -258,15 +258,16 @@ void attention_kernel(Attention args) {
     __shared__ int wave_keep[waves];
     const int wave = threadIdx.x / kWave;
     const int lane = threadIdx.x % kWave;
-    const int vote_wave_first = wave / 2 * 2;
+    constexpr int vote_waves = VoteRows / kMatrix;
+    const int vote_wave_first = wave / vote_waves * vote_waves;
     const bool count_owner = lane == 0 && (!Causal || wave == vote_wave_first);
     const int col = lane % kMatrix;
     const int row_first = (lane / kMatrix) * 4;
     const int b = blockIdx.y;
     const int group_size = args.query_heads / args.kv_heads;
-    const int group_rows = group_size <= kMatrix ? group_size : 1;
+    const int group_rows = GroupRows != 0 ? GroupRows : (group_size <= kMatrix ? group_size : 1);
     const int q_head = Causal ? blockIdx.x : blockIdx.x * group_rows;
-    const int kv_head = q_head / group_size;
+    const int kv_head = GroupRows != 0 ? blockIdx.x : q_head / group_size;
     const int length = Causal ? args.length : args.lengths[b * args.length_stride];
     const int query_block = static_cast<int>(blockIdx.z);
     const int q_first = Causal ? query_block * kPrefillRows + wave * kMatrix : 0;
@@ -290,10 +291,19 @@ void attention_kernel(Attention args) {
     if (col < q_count) {
         const Word* q_row = args.q + args.q_layout.offset(
             b, Causal ? q_first + col : 0, Causal ? q_head : q_head + col);
-        #pragma unroll
-        for (int d = 0; d < kDim / kMatrix; ++d)
-            query[d] = load4(q_row + (d * kMatrix + row_first) * args.q_layout.dim,
-                             args.q_layout.dim);
+        const bool aligned = args.q_layout.dim == 1 && (reinterpret_cast<uintptr_t>(q_row) & 7u) == 0;
+        if (aligned) {
+            #pragma unroll
+            for (int d = 0; d < kDim / kMatrix; ++d) {
+                query[d] = load4_aligned(q_row + d * kMatrix + row_first);
+            }
+        } else {
+            #pragma unroll
+            for (int d = 0; d < kDim / kMatrix; ++d) {
+                query[d] = load4(q_row + (d * kMatrix + row_first) * args.q_layout.dim,
+                                 args.q_layout.dim);
+            }
+        }
     }
 
     Fragment maximum = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
@@ -324,9 +334,9 @@ void attention_kernel(Attention args) {
         }
         Fragment score[tile_size / kMatrix] = {};
         #pragma unroll
-        for (int key_block = 0; key_block < tile_size / kMatrix; ++key_block) {
+        for (int d = 0; d < kDim / kMatrix; ++d) {
             #pragma unroll
-            for (int d = 0; d < kDim / kMatrix; ++d) {
+            for (int key_block = 0; key_block < tile_size / kMatrix; ++key_block) {
                 Packed key_fragment;
                 if constexpr (Causal) {
                     key_fragment = load4_aligned(&kv_tile[0][0] + ((key_block * (kDim / kMatrix) + d) * kWave + lane) * 4);
@@ -381,7 +391,11 @@ void attention_kernel(Attention args) {
             if constexpr (Causal) {
                 if (lane == 0) wave_keep[wave] = keep_wave;
                 __syncthreads();
-                keep_group = wave_keep[vote_wave_first] || wave_keep[vote_wave_first + 1];
+                if constexpr (vote_waves == 1) {
+                    keep_group = keep_wave != 0;
+                } else {
+                    keep_group = wave_keep[vote_wave_first] || wave_keep[vote_wave_first + 1];
+                }
                 keep_any = false;
                 #pragma unroll
                 for (int w = 0; w < waves; ++w) keep_any |= wave_keep[w] != 0;
@@ -392,7 +406,7 @@ void attention_kernel(Attention args) {
         }
         if constexpr (Count) {
             if (count_owner) {
-                const int rows = Causal ? max(0, min(kVoteRows, length - q_first)
+                const int rows = Causal ? max(0, min(VoteRows, length - q_first)
                                                   - max(0, token_first - q_first))
                                         : q_count;
                 total += rows;
@@ -580,7 +594,7 @@ py::dict blasst_config(int64_t batch, int64_t query_heads, int64_t kv_heads, int
     decode["seed_first_tile"] = splits > 1;
     prefill["Br"] = kPrefillRows;
     prefill["Bc"] = kPrefillTile;
-    prefill["vote_rows"] = kVoteRows;
+    prefill["vote_rows"] = query_heads / kv_heads > 4 ? kMatrix : kVoteRows;
     config["decode"] = decode;
     config["prefill"] = prefill;
     return config;
@@ -610,7 +624,15 @@ Tensor blasst_decode(const Tensor& q, const Tensor& k, const Tensor& v, const Te
     }
     const dim3 grid(groups, q.size(0), args.splits);
     const auto stream = current_stream();
-    if (stats) {
+    if (!stats && args.query_heads / args.kv_heads == kMatrix) {
+        if (threshold == 0) {
+            hipLaunchKernelGGL((attention_kernel<false, false, kDecodeTile, true, kMatrix>),
+                               grid, dim3(kWave), 0, stream, args);
+        } else {
+            hipLaunchKernelGGL((attention_kernel<false, false, kDecodeTile, false, kMatrix>),
+                               grid, dim3(kWave), 0, stream, args);
+        }
+    } else if (stats) {
         hipLaunchKernelGGL((attention_kernel<false, true, kDecodeTile>), grid, dim3(kWave), 0, stream, args);
     } else if (threshold == 0) {
         hipLaunchKernelGGL((attention_kernel<false, false, kDecodeTile, true>), grid, dim3(kWave), 0, stream, args);
@@ -646,7 +668,15 @@ Tensor blasst_prefill(const Tensor& q, const Tensor& k, const Tensor& v, double 
     check_launch();
     hipLaunchKernelGGL((pack_prefill<kPrefillTile, true>), pack_grid, dim3(256), 0, stream, args);
     check_launch();
-    if (stats) {
+    if (args.query_heads / args.kv_heads > 4 && (stats || args.prefill_log_threshold != -INFINITY)) {
+        if (stats) {
+            hipLaunchKernelGGL((attention_kernel<true, true, kPrefillTile, false, 0, kMatrix>), grid,
+                               dim3(kPrefillRows / kMatrix * kWave), 0, stream, args);
+        } else {
+            hipLaunchKernelGGL((attention_kernel<true, false, kPrefillTile, false, 0, kMatrix>), grid,
+                               dim3(kPrefillRows / kMatrix * kWave), 0, stream, args);
+        }
+    } else if (stats) {
         hipLaunchKernelGGL((attention_kernel<true, true, kPrefillTile>), grid, dim3(kPrefillRows / kMatrix * kWave), 0, stream, args);
     } else {
         hipLaunchKernelGGL((attention_kernel<true, false, kPrefillTile>), grid, dim3(kPrefillRows / kMatrix * kWave), 0, stream, args);
