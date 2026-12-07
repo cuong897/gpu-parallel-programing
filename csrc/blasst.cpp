@@ -17,6 +17,7 @@ using Word = unsigned short;
 using Packed = short __attribute__((ext_vector_type(4)));
 using Fragment = float __attribute__((ext_vector_type(4)));
 constexpr int kDim = 128;
+constexpr double kLog2E = 1.4426950408889634074;
 constexpr int kWave = 64;
 constexpr int kMatrix = 16;
 constexpr int kTile = 64;
@@ -26,6 +27,7 @@ constexpr int kDecodeLargeTile = 32;
 constexpr int kPrefillRows = 128;
 constexpr int kVoteRows = 32;
 constexpr int kPartialSize = kDim + 2;
+constexpr int kMaxSplits = 128;
 // Padding shifts adjacent token rows across LDS banks during P * V.
 constexpr int kLdsStride = kDim + 8;
 
@@ -36,9 +38,11 @@ int decode_tile(int query_heads, int kv_heads) {
 int decode_splits(int batch, int kv_heads, int length, int tile) {
     if (batch == 0 || kv_heads == 0) return 1;
     const int tiles = ((length + kTile - 1) / kTile) * (kTile / tile);
-    const int split_budget = tile == kDecodeLargeTile ? 4096 : 1664;
-    return std::max(1, std::min((split_budget + batch * kv_heads - 1) / (batch * kv_heads),
-                               std::min(64, tiles / 8)));
+    const int groups = batch * kv_heads;
+    const int split_budget = tile == kDecodeLargeTile ? 6144 : groups <= 32 ? 1664 : 3584;
+    const int cap = groups <= 32 ? 64 : kMaxSplits;
+    return std::max(1, std::min((split_budget + groups - 1) / groups,
+                               std::min(cap, tiles / 8)));
 }
 
 struct Layout {
@@ -62,6 +66,7 @@ Layout layout(const Tensor& tensor) {
 struct Attention {
     const Word *q, *k, *v;
     Word* output;
+    Word* packed_values;
     Layout q_layout, k_layout, v_layout, out_layout;
     const int *pages, *lengths;
     int64_t page_batch, page_token, length_stride;
@@ -73,12 +78,12 @@ struct Attention {
     int64_t stats_stride;
 };
 
-__device__ Word to_bf16(float x) {
+__device__ __forceinline__ Word to_bf16(float x) {
     unsigned bits = __float_as_uint(x);
     return static_cast<Word>((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
 }
 
-__device__ Packed load4(const Word* base, int64_t stride) {
+__device__ __forceinline__ Packed load4(const Word* base, int64_t stride) {
     Packed packed;
     if (stride == 1) {
         __builtin_memcpy(&packed, base, sizeof(packed));
@@ -89,6 +94,13 @@ __device__ Packed load4(const Word* base, int64_t stride) {
     return packed;
 }
 
+// Every LDS fragment begins at a four-word boundary.
+__device__ __forceinline__ Packed load4_aligned(const Word* base) {
+    Packed packed;
+    __builtin_memcpy(&packed, __builtin_assume_aligned(base, sizeof(packed)), sizeof(packed));
+    return packed;
+}
+
 template<int Threads, int Tile>
 __device__ __forceinline__ void stage_kv(Word* tile, const Word* input, Layout strides,
                          int page, int first, int head, int count) {
@@ -96,6 +108,20 @@ __device__ __forceinline__ void stage_kv(Word* tile, const Word* input, Layout s
     constexpr int chunks_per_row = kDim / copy_width;
     static_assert(Tile * chunks_per_row % Threads == 0);
     const auto base = strides.offset(page, first, head);
+    const Word* first_row = input + base;
+    if (count == Tile && strides.dim == 1 && (strides.token % copy_width) == 0
+        && (reinterpret_cast<uintptr_t>(first_row) & 15u) == 0) {
+        #pragma unroll
+        for (int slice = 0; slice < Tile * chunks_per_row / Threads; ++slice) {
+            const int chunk = slice * Threads + threadIdx.x;
+            const int token = chunk / chunks_per_row;
+            const int dim = (chunk % chunks_per_row) * copy_width;
+            void* dst = __builtin_assume_aligned(tile + token * kLdsStride + dim, 16);
+            const void* src = __builtin_assume_aligned(first_row + token * strides.token + dim, 16);
+            __builtin_memcpy(dst, src, copy_width * sizeof(Word));
+        }
+        return;
+    }
     #pragma unroll 4
     for (int slice = 0; slice < Tile * chunks_per_row / Threads; ++slice) {
         const int chunk = slice * Threads + threadIdx.x;
@@ -119,28 +145,109 @@ __device__ __forceinline__ void stage_kv(Word* tile, const Word* input, Layout s
     }
 }
 
-__device__ float row_max(float x) {
+// Store each value tile with consecutive keys for each head feature.
+// This layout is reused by every causal query block that visits the tile.
+template<int Tile>
+__global__ void pack_prefill_values(Attention args) {
+    constexpr int threads = 256;
+    alignas(16) __shared__ Word original[Tile][kLdsStride];
+    const int b = blockIdx.z;
+    const int head = blockIdx.y;
+    const int tile = blockIdx.x;
+    const int first = tile * Tile;
+    const int tiles = (args.length + Tile - 1) / Tile;
+    const int count = min(Tile, args.length - first);
+    stage_kv<threads, Tile>(&original[0][0], args.v, args.v_layout, b, first, head, count);
+    __syncthreads();
+
+    Word* dst = args.packed_values + ((static_cast<int64_t>(b) * args.kv_heads + head) * tiles
+                                    + tile) * kDim * Tile;
+    constexpr int width = 4;
     #pragma unroll
-    for (int shift = 8; shift != 0; shift /= 2) x = fmaxf(x, __shfl_xor(x, shift, 16));
-    return x;
+    for (int slice = 0; slice < Tile * kDim / width / threads; ++slice) {
+        const int chunk = slice * threads + threadIdx.x;
+        const int dim = chunk / (Tile / width);
+        const int key = (chunk % (Tile / width)) * width;
+        Packed value;
+        #pragma unroll
+        for (int i = 0; i < width; ++i) value[i] = original[key + i][dim];
+        __builtin_memcpy(__builtin_assume_aligned(dst + chunk * width, 8), &value, sizeof(value));
+    }
 }
 
-__device__ float row_sum(float x) {
+template<int Threads, int Tile>
+__device__ __forceinline__ void stage_prefill_values(Word* dst, const Word* src) {
+    constexpr int width = 8;
     #pragma unroll
-    for (int shift = 8; shift != 0; shift /= 2) x += __shfl_xor(x, shift, 16);
-    return x;
+    for (int slice = 0; slice < kDim * Tile / width / Threads; ++slice) {
+        const int chunk = slice * Threads + threadIdx.x;
+        const int dim = chunk / (Tile / width);
+        const int keys = (chunk % (Tile / width)) * width;
+        __builtin_memcpy(__builtin_assume_aligned(dst + dim * (Tile + width) + keys, 16),
+                         __builtin_assume_aligned(src + chunk * width, 16), width * sizeof(Word));
+    }
 }
 
-__device__ Fragment mfma(Packed a, Packed b, Fragment c) {
+template<int Distance>
+__device__ __forceinline__ float rotate_row(float value) {
+    constexpr int row_rotate = 0x120 + Distance;
+    return __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(value), row_rotate, 0xf, 0xf, false));
+}
+
+__device__ __forceinline__ float row_max(float x) {
+    x = fmaxf(x, rotate_row<8>(x));
+    x = fmaxf(x, rotate_row<4>(x));
+    x = fmaxf(x, rotate_row<2>(x));
+    return fmaxf(x, rotate_row<1>(x));
+}
+
+__device__ __forceinline__ float row_sum(float x) {
+    x += rotate_row<8>(x);
+    x += rotate_row<4>(x);
+    x += rotate_row<2>(x);
+    return x + rotate_row<1>(x);
+}
+
+__device__ __forceinline__ Fragment mfma(Packed a, Packed b, Fragment c) {
     return __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(a, b, c, 0, 0, 0);
 }
 
+template<int Tile>
+__device__ __forceinline__ void load_decode_keys(
+        Packed (&fragments)[Tile / kMatrix][kDim / kMatrix], const Attention& args,
+        int b, int kv_head, int length, int tile, int col, int row_first) {
+    const int token_first = tile * Tile;
+    const int count = min(Tile, length - token_first);
+    const int page = args.pages[b * args.page_batch + (token_first / kTile) * args.page_token];
+    const Word* first = args.k + args.k_layout.offset(page, token_first % kTile, kv_head);
+    const bool aligned_keys = args.k_layout.dim == 1 && (args.k_layout.token % 4) == 0
+        && (reinterpret_cast<uintptr_t>(first) & 7u) == 0;
+    #pragma unroll
+    for (int block = 0; block < Tile / kMatrix; ++block) {
+        const int key = block * kMatrix + col;
+        #pragma unroll
+        for (int d = 0; d < kDim / kMatrix; ++d) {
+            Packed value{};
+            if (key < count) {
+                const auto offset = key * args.k_layout.token
+                    + (d * kMatrix + row_first) * args.k_layout.dim;
+                value = aligned_keys ? load4_aligned(first + offset)
+                                     : load4(first + offset, args.k_layout.dim);
+            }
+            fragments[block][d] = value;
+        }
+    }
+}
+
 // One wave handles up to 16 rows. Prefill pairs two waves for its shared vote.
-template<bool Causal, bool Count, int Tile>
-__global__ void attention_kernel(Attention args) {
+template<bool Causal, bool Count, int Tile, bool Dense = false, bool Prefetch = !Causal>
+__global__ __launch_bounds__(Causal ? kPrefillRows / kMatrix * kWave : kWave)
+void attention_kernel(Attention args) {
     constexpr int tile_size = Tile;
     constexpr int waves = Causal ? kPrefillRows / kMatrix : 1;
     alignas(16) __shared__ Word kv_tile[tile_size][kLdsStride];
+    alignas(16) __shared__ Word prefill_values[Causal ? kDim : 1][Causal ? tile_size + 8 : 1];
+    Word* value_tile = Causal ? &prefill_values[0][0] : &kv_tile[0][0];
     alignas(8) __shared__ Word weights[waves][kMatrix][tile_size + 8];
     __shared__ int wave_keep[waves];
     const int wave = threadIdx.x / kWave;
@@ -165,13 +272,13 @@ __global__ void attention_kernel(Attention args) {
     const int tile_end = Causal ? min(tile_count, (query_block * kPrefillRows +
                         kPrefillRows + tile_size - 1) / tile_size)
                        : min(tile_count, tile_first + tiles_per_split);
-    float threshold = args.prefill_log_threshold;
-    if constexpr (!Causal) {
+    float threshold = Dense ? -INFINITY : args.prefill_log_threshold;
+    if constexpr (!Causal && !Dense) {
         threshold = args.threshold > 0 && args.threshold < length
-                  ? static_cast<float>(log(args.threshold / length)) : -INFINITY;
+                  ? static_cast<float>(log2(args.threshold / length)) : -INFINITY;
     }
     // The seed tile only supplies a maximum for voting in later decode splits.
-    const bool seed = !Causal && split > 0 && tile_first < tile_end && threshold != -INFINITY;
+    const bool seed = !Causal && !Dense && split > 0 && tile_first < tile_end && threshold != -INFINITY;
 
     Packed query[kDim / kMatrix] = {};
     if (col < q_count) {
@@ -183,13 +290,18 @@ __global__ void attention_kernel(Attention args) {
                              args.q_layout.dim);
     }
 
-    Fragment seen = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
-    Fragment maximum = seen;
+    Fragment maximum = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
     Fragment denominator = {};
     Fragment output[kDim / kMatrix] = {};
     unsigned skipped = 0;
     unsigned total = 0;
 
+    Packed keys[Causal ? 1 : tile_size / kMatrix][Causal ? 1 : kDim / kMatrix];
+    if constexpr (Prefetch) {
+        if (tile_first < tile_end) {
+            load_decode_keys<Tile>(keys, args, b, kv_head, length, seed ? 0 : tile_first, col, row_first);
+        }
+    }
     for (int loop = tile_first - int(seed); loop < tile_end; ++loop) {
         const bool seed_only = loop < tile_first;
         const int tile = seed_only ? 0 : loop;
@@ -198,19 +310,51 @@ __global__ void attention_kernel(Attention args) {
         const int page = Causal ? b
             : args.pages[b * args.page_batch + (token_first / kTile) * args.page_token];
         const int key_start = Causal ? token_first : token_first % kTile;
-        stage_kv<waves * kWave, tile_size>(&kv_tile[0][0], args.k, args.k_layout, page, key_start, kv_head, key_count);
-        __syncthreads();
+        if constexpr (Causal) {
+            stage_kv<waves * kWave, tile_size>(&kv_tile[0][0], args.k, args.k_layout,
+                                                page, key_start, kv_head, key_count);
+            __syncthreads();
+        }
+        const Word* current_keys = nullptr;
+        bool aligned_keys = false;
+        if constexpr (!Causal && !Prefetch) {
+            const auto offset = args.k_layout.offset(page, key_start, kv_head);
+            current_keys = args.k + offset;
+            aligned_keys = args.k_layout.dim == 1 && (args.k_layout.token % 4) == 0
+                && (reinterpret_cast<uintptr_t>(current_keys) & 7u) == 0;
+        }
         Fragment score[tile_size / kMatrix] = {};
         #pragma unroll
         for (int key_block = 0; key_block < tile_size / kMatrix; ++key_block) {
             const Word* key_row = kv_tile[key_block * kMatrix + col];
             #pragma unroll
             for (int d = 0; d < kDim / kMatrix; ++d) {
-                const Packed key_fragment = load4(key_row + d * kMatrix + row_first, 1);
+                Packed key_fragment;
+                if constexpr (Causal) {
+                    key_fragment = load4_aligned(key_row + d * kMatrix + row_first);
+                } else if constexpr (Prefetch) {
+                    key_fragment = keys[key_block][d];
+                } else {
+                    const int key = key_block * kMatrix + col;
+                    key_fragment = Packed{};
+                    if (key < key_count) {
+                        const auto offset = key * args.k_layout.token
+                            + (d * kMatrix + row_first) * args.k_layout.dim;
+                        key_fragment = aligned_keys ? load4_aligned(current_keys + offset)
+                                                     : load4(current_keys + offset, args.k_layout.dim);
+                    }
+                }
                 score[key_block] = mfma(query[d], key_fragment, score[key_block]);
             }
         }
+        if constexpr (Prefetch) {
+            if (loop + 1 < tile_end) {
+                load_decode_keys<Tile>(keys, args, b, kv_head, length, loop + 1, col, row_first);
+            }
+        }
 
+        const bool full_tile = q_count == kMatrix && key_count == tile_size
+            && (!Causal || token_first + tile_size <= q_first);
         Fragment tile_max;
         bool keep = false;
         #pragma unroll
@@ -221,20 +365,22 @@ __global__ void attention_kernel(Attention args) {
             for (int key_block = 0; key_block < tile_size / kMatrix; ++key_block) {
                 const int key = key_block * kMatrix + col;
                 float x = -INFINITY;
-                if (query_row < q_count && key < key_count &&
-                    (!Causal || token_first + key <= q_first + query_row)) {
+                if (full_tile || (query_row < q_count && key < key_count &&
+                    (!Causal || token_first + key <= q_first + query_row))) {
                     x = score[key_block][row] * args.scale;
                 }
                 score[key_block][row] = x;
                 best = fmaxf(best, x);
             }
             tile_max[row] = row_max(best);
-            seen[row] = fmaxf(seen[row], tile_max[row]);
+            // A skipped tile cannot raise any row's maximum. A seed sets the
+            // scale for later tiles but contributes no probability or output.
+            if (seed_only) maximum[row] = tile_max[row];
             keep |= tile_max[row] != -INFINITY &&
-                    (threshold == -INFINITY || tile_max[row] - seen[row] >= threshold);
+                    (threshold == -INFINITY || tile_max[row] - maximum[row] >= threshold);
         }
         if (seed_only) {
-            __syncthreads();
+            if constexpr (Causal) __syncthreads();
             continue;
         }
 
@@ -265,49 +411,66 @@ __global__ void attention_kernel(Attention args) {
             }
         }
         if (!keep_any) {
-            __syncthreads();
+            if constexpr (Causal) __syncthreads();
             continue;
         }
 
         if (keep_group) {
+            Fragment rescale;
+            bool changed = false;
             #pragma unroll
             for (int row = 0; row < 4; ++row) {
                 const float next = fmaxf(maximum[row], tile_max[row]);
-                const float alpha = denominator[row] == 0.f ? 0.f : __expf(maximum[row] - next);
+                const bool raised_maximum = maximum[row] < next;
+                const float alpha = raised_maximum ? __builtin_amdgcn_exp2f(maximum[row] - next) : 1.f;
+                rescale[row] = alpha;
+                changed |= raised_maximum;
                 float sum = 0.f;
                 #pragma unroll
                 for (int key_block = 0; key_block < tile_size / kMatrix; ++key_block) {
                     const float x = score[key_block][row];
-                    const float p = x != -INFINITY ? __expf(x - next) : 0.f;
+                    const float p = x != -INFINITY ? __builtin_amdgcn_exp2f(x - next) : 0.f;
                     sum += p;
                     weights[wave][row_first + row][key_block * kMatrix + col] = to_bf16(p);
                 }
-                denominator[row] = denominator[row] * alpha + row_sum(sum);
+                denominator[row] = fmaf(denominator[row], alpha, sum);
                 maximum[row] = next;
+            }
+            if (__any(changed)) {
                 #pragma unroll
-                for (int d = 0; d < kDim / kMatrix; ++d) output[d][row] *= alpha;
+                for (int d = 0; d < kDim / kMatrix; ++d) output[d] *= rescale;
             }
         }
-        __syncthreads();
-
-        stage_kv<waves * kWave, tile_size>(&kv_tile[0][0], args.v, args.v_layout, page, key_start, kv_head, key_count);
+        if constexpr (Causal) {
+            const Word* packed = args.packed_values + ((static_cast<int64_t>(b) * args.kv_heads + kv_head)
+                                 * tile_count + tile) * kDim * Tile;
+            stage_prefill_values<waves * kWave, Tile>(value_tile, packed);
+        } else {
+            stage_kv<waves * kWave, tile_size>(value_tile, args.v, args.v_layout, page, key_start, kv_head, key_count);
+        }
         __syncthreads();
         if (keep_group && valid_rows > 0) {
             #pragma unroll
             for (int key_block = 0; key_block < tile_size / kMatrix; ++key_block) {
                 const int key_first = key_block * kMatrix + row_first;
-                const Packed probability = load4(&weights[wave][col][key_first], 1);
+                const Packed probability = load4_aligned(&weights[wave][col][key_first]);
                 #pragma unroll
                 for (int d = 0; d < kDim / kMatrix; ++d) {
                     Packed values;
-                    #pragma unroll
-                    for (int j = 0; j < 4; ++j)
-                        values[j] = static_cast<short>(kv_tile[key_first + j][d * kMatrix + col]);
+                    if constexpr (Causal) {
+                        values = load4_aligned(&prefill_values[d * kMatrix + col][key_first]);
+                    } else {
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            values[j] = static_cast<short>(value_tile[(key_first + j) * kLdsStride
+                                                                    + d * kMatrix + col]);
+                        }
+                    }
                     output[d] = mfma(probability, values, output[d]);
                 }
             }
         }
-        __syncthreads();
+        if constexpr (!Causal) __syncthreads();
     }
 
     #pragma unroll
@@ -315,6 +478,8 @@ __global__ void attention_kernel(Attention args) {
         const int query_row = row_first + row;
         if (query_row >= q_count) break;
         const int h = Causal ? q_head : q_head + query_row;
+        // Each lane kept its share under the same running row maximum.
+        denominator[row] = row_sum(denominator[row]);
         if (!Causal && args.splits > 1) {
             float* state = args.partial +
                 ((static_cast<int64_t>(b) * args.query_heads + h) * args.splits + split) * kPartialSize;
@@ -346,20 +511,33 @@ __global__ void merge_decode(Attention args) {
     const int d = threadIdx.x;
     const float* row = args.partial +
                        (static_cast<int64_t>(b) * args.query_heads + h) * args.splits * kPartialSize;
-    __shared__ float factors[64];
-    __shared__ float reciprocal;
-    if (d == 0) {
-        float maximum = -INFINITY;
-        for (int s = 0; s < args.splits; ++s) maximum = fmaxf(maximum, row[s * kPartialSize + kDim]);
-        float denominator = 0;
-        for (int s = 0; s < args.splits; ++s) {
-            const float* split = row + s * kPartialSize;
-            factors[s] = split[kDim + 1] > 0 ? __expf(split[kDim] - maximum) : 0.f;
-            denominator += factors[s] * split[kDim + 1];
-        }
-        reciprocal = denominator > 0 ? 1.f / denominator : 0.f;
+    __shared__ float factors[kMaxSplits];
+    __shared__ float wave_max[kDim / kWave];
+    __shared__ float wave_sum[kDim / kWave];
+    const int lane = d % kWave;
+    const int wave = d / kWave;
+    const float* split = d < args.splits ? row + d * kPartialSize : nullptr;
+    const float split_max = split ? split[kDim] : -INFINITY;
+    float maximum = split_max;
+    #pragma unroll
+    for (int shift = kWave / 2; shift > 0; shift /= 2) {
+        maximum = fmaxf(maximum, __shfl_xor(maximum, shift, kWave));
     }
+    if (lane == 0) wave_max[wave] = maximum;
     __syncthreads();
+    maximum = fmaxf(wave_max[0], wave_max[1]);
+    const float split_denom = split ? split[kDim + 1] : 0.f;
+    const float factor = split_denom > 0.f ? __builtin_amdgcn_exp2f(split_max - maximum) : 0.f;
+    if (split) factors[d] = factor;
+    float denominator = factor * split_denom;
+    #pragma unroll
+    for (int shift = kWave / 2; shift > 0; shift /= 2) {
+        denominator += __shfl_xor(denominator, shift, kWave);
+    }
+    if (lane == 0) wave_sum[wave] = denominator;
+    __syncthreads();
+    denominator = wave_sum[0] + wave_sum[1];
+    const float reciprocal = denominator > 0.f ? 1.f / denominator : 0.f;
     float output = 0.f;
     for (int s = 0; s < args.splits; ++s) output += factors[s] * row[s * kPartialSize + d];
     args.output[args.out_layout.offset(b, 0, h) + d * args.out_layout.dim] = to_bf16(output * reciprocal);
@@ -395,7 +573,7 @@ Attention make_args(const Tensor& q, const Tensor& k, const Tensor& v, Tensor& o
     args.out_layout = layout(out);
     args.query_heads = q.size(-2);
     args.kv_heads = k.size(-2);
-    args.scale = scale;
+    args.scale = static_cast<float>(scale * kLog2E);
     args.threshold = threshold;
     args.splits = 1;
     if (stats) {
@@ -450,12 +628,19 @@ Tensor blasst_decode(const Tensor& q, const Tensor& k, const Tensor& v, const Te
     if (tile == kDecodeSmallTile) {
         if (stats) {
             hipLaunchKernelGGL((attention_kernel<false, true, kDecodeSmallTile>), grid, dim3(kWave), 0, stream, args);
+        } else if (threshold == 0) {
+            hipLaunchKernelGGL((attention_kernel<false, false, kDecodeSmallTile, true>), grid, dim3(kWave), 0, stream, args);
+        } else if (q.size(0) * args.kv_heads <= 32) {
+            hipLaunchKernelGGL((attention_kernel<false, false, kDecodeSmallTile, false, false>),
+                               grid, dim3(kWave), 0, stream, args);
         } else {
             hipLaunchKernelGGL((attention_kernel<false, false, kDecodeSmallTile>), grid, dim3(kWave), 0, stream, args);
         }
     } else {
         if (stats) {
             hipLaunchKernelGGL((attention_kernel<false, true, kDecodeLargeTile>), grid, dim3(kWave), 0, stream, args);
+        } else if (threshold == 0) {
+            hipLaunchKernelGGL((attention_kernel<false, false, kDecodeLargeTile, true>), grid, dim3(kWave), 0, stream, args);
         } else {
             hipLaunchKernelGGL((attention_kernel<false, false, kDecodeLargeTile>), grid, dim3(kWave), 0, stream, args);
         }
@@ -477,9 +662,15 @@ Tensor blasst_prefill(const Tensor& q, const Tensor& k, const Tensor& v, double 
     args.length = q.size(1);
     if (q.size(0) == 0 || args.length == 0) return out;
     args.prefill_log_threshold = threshold > 0 && threshold < args.length
-                               ? static_cast<float>(std::log(threshold / args.length)) : -INFINITY;
+                               ? static_cast<float>(std::log2(threshold / args.length)) : -INFINITY;
     const dim3 grid(args.query_heads, q.size(0), (args.length + kPrefillRows - 1) / kPrefillRows);
     const auto stream = current_stream();
+    const int tiles = (args.length + kPrefillTile - 1) / kPrefillTile;
+    Tensor packed = torch::empty({q.size(0), args.kv_heads, tiles, kDim, kPrefillTile}, q.options());
+    args.packed_values = reinterpret_cast<Word*>(packed.data_ptr<c10::BFloat16>());
+    hipLaunchKernelGGL((pack_prefill_values<kPrefillTile>), dim3(tiles, args.kv_heads, q.size(0)),
+                       dim3(256), 0, stream, args);
+    check_launch();
     if (stats) {
         hipLaunchKernelGGL((attention_kernel<true, true, kPrefillTile>), grid, dim3(kPrefillRows / kMatrix * kWave), 0, stream, args);
     } else {
