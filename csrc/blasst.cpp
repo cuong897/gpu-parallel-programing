@@ -70,17 +70,20 @@ __device__ Packed load4(const Word* base, int64_t stride) {
     if (stride == 1) {
         __builtin_memcpy(&packed, base, sizeof(packed));
     } else {
+        #pragma unroll
         for (int i = 0; i < 4; ++i) packed[i] = static_cast<short>(base[i * stride]);
     }
     return packed;
 }
 
 __device__ float row_max(float x) {
+    #pragma unroll
     for (int shift = 8; shift != 0; shift /= 2) x = fmaxf(x, __shfl_xor(x, shift, 16));
     return x;
 }
 
 __device__ float row_sum(float x) {
+    #pragma unroll
     for (int shift = 8; shift != 0; shift /= 2) x += __shfl_xor(x, shift, 16);
     return x;
 }
@@ -95,7 +98,6 @@ __global__ void attention_kernel(Attention args) {
     constexpr int waves = Causal ? 2 : 1;
     __shared__ Word weights[waves][kMatrix][kTile];
     __shared__ int wave_keep[waves];
-    __shared__ int wave_rows[waves];
     const int wave = threadIdx.x / kWave;
     const int lane = threadIdx.x % kWave;
     const int col = lane % kMatrix;
@@ -126,6 +128,7 @@ __global__ void attention_kernel(Attention args) {
     if (col < q_count) {
         const Word* q_row = args.q + args.q_layout.offset(
             b, Causal ? q_first + col : 0, Causal ? q_head : q_head + col);
+        #pragma unroll
         for (int d = 0; d < kDim / kMatrix; ++d)
             query[d] = load4(q_row + (d * kMatrix + row_first) * args.q_layout.dim,
                              args.q_layout.dim);
@@ -147,8 +150,10 @@ __global__ void attention_kernel(Attention args) {
             : args.pages[b * args.page_batch + tile * args.page_token];
         const int key_start = Causal ? token_first : 0;
         Fragment score[kTile / kMatrix] = {};
+        #pragma unroll
         for (int key_block = 0; key_block < kTile / kMatrix; ++key_block) {
             const int key = key_block * kMatrix + col;
+            #pragma unroll
             for (int d = 0; d < kDim / kMatrix; ++d) {
                 Packed key_fragment = {};
                 if (key < key_count) {
@@ -162,9 +167,11 @@ __global__ void attention_kernel(Attention args) {
 
         Fragment tile_max;
         bool keep = false;
+        #pragma unroll
         for (int row = 0; row < 4; ++row) {
             const int query_row = row_first + row;
             float best = -INFINITY;
+            #pragma unroll
             for (int key_block = 0; key_block < kTile / kMatrix; ++key_block) {
                 const int key = key_block * kMatrix + col;
                 float x = -INFINITY;
@@ -183,16 +190,22 @@ __global__ void attention_kernel(Attention args) {
         if (seed_only) continue;
 
         const int valid_rows = Causal ? max(0, q_count - max(0, token_first - q_first)) : q_count;
-        const int keep_wave = __any(keep);
-        if (lane == 0) {
-            wave_keep[wave] = keep_wave;
-            if constexpr (Count) wave_rows[wave] = valid_rows;
+        bool keep_group = true;
+        if (threshold != -INFINITY) {
+            const int keep_wave = __any(keep);
+            if constexpr (Causal) {
+                if (lane == 0) wave_keep[wave] = keep_wave;
+                __syncthreads();
+                keep_group = wave_keep[0] || wave_keep[1];
+            } else {
+                keep_group = keep_wave;
+            }
         }
-        __syncthreads();
-        const bool keep_group = wave_keep[0] || (Causal && wave_keep[waves - 1]);
         if constexpr (Count) {
             if (threadIdx.x == 0) {
-                const int rows = wave_rows[0] + (Causal ? wave_rows[waves - 1] : 0);
+                const int rows = Causal ? max(0, min(kPrefillRows, length - q_first)
+                                                  - max(0, token_first - q_first))
+                                        : q_count;
                 total += rows;
                 if (!keep_group) skipped += rows;
             }
@@ -202,28 +215,34 @@ __global__ void attention_kernel(Attention args) {
             continue;
         }
 
+        #pragma unroll
         for (int row = 0; row < 4; ++row) {
             const float next = fmaxf(maximum[row], tile_max[row]);
-            const float alpha = denominator[row] == 0.f ? 0.f : expf(maximum[row] - next);
+            const float alpha = denominator[row] == 0.f ? 0.f : __expf(maximum[row] - next);
             float sum = 0.f;
+            #pragma unroll
             for (int key_block = 0; key_block < kTile / kMatrix; ++key_block) {
                 const float x = score[key_block][row];
-                const float p = x != -INFINITY ? expf(x - next) : 0.f;
+                const float p = x != -INFINITY ? __expf(x - next) : 0.f;
                 sum += p;
                 weights[wave][row_first + row][key_block * kMatrix + col] = to_bf16(p);
             }
             denominator[row] = denominator[row] * alpha + row_sum(sum);
             maximum[row] = next;
+            #pragma unroll
             for (int d = 0; d < kDim / kMatrix; ++d) output[d][row] *= alpha;
         }
         __syncthreads();
 
         if (valid_rows > 0) {
+            #pragma unroll
             for (int key_block = 0; key_block < kTile / kMatrix; ++key_block) {
                 const int key_first = key_block * kMatrix + row_first;
                 const Packed probability = load4(&weights[wave][col][key_first], 1);
+                #pragma unroll
                 for (int d = 0; d < kDim / kMatrix; ++d) {
                     Packed values = {};
+                    #pragma unroll
                     for (int j = 0; j < 4; ++j) {
                         if (key_first + j < key_count) {
                             const auto v_offset = args.v_layout.offset(
@@ -239,6 +258,7 @@ __global__ void attention_kernel(Attention args) {
         __syncthreads();
     }
 
+    #pragma unroll
     for (int row = 0; row < 4; ++row) {
         const int query_row = row_first + row;
         if (query_row >= q_count) break;
@@ -250,10 +270,12 @@ __global__ void attention_kernel(Attention args) {
                 state[kDim] = maximum[row];
                 state[kDim + 1] = denominator[row];
             }
+            #pragma unroll
             for (int d = 0; d < kDim / kMatrix; ++d) state[d * kMatrix + col] = output[d][row];
         } else {
             Word* out_row = args.output + args.out_layout.offset(b, Causal ? q_first + query_row : 0, h);
             const float reciprocal = denominator[row] > 0 ? 1.f / denominator[row] : 0.f;
+            #pragma unroll
             for (int d = 0; d < kDim / kMatrix; ++d)
                 out_row[(d * kMatrix + col) * args.out_layout.dim] = to_bf16(output[d][row] * reciprocal);
         }
@@ -280,7 +302,7 @@ __global__ void merge_decode(Attention args) {
         float denominator = 0;
         for (int s = 0; s < args.splits; ++s) {
             const float* split = row + s * kPartialSize;
-            factors[s] = split[kDim + 1] > 0 ? expf(split[kDim] - maximum) : 0.f;
+            factors[s] = split[kDim + 1] > 0 ? __expf(split[kDim] - maximum) : 0.f;
             denominator += factors[s] * split[kDim + 1];
         }
         reciprocal = denominator > 0 ? 1.f / denominator : 0.f;
