@@ -22,6 +22,8 @@ constexpr int kMatrix = 16;
 constexpr int kTile = 64;
 constexpr int kPrefillRows = 32;
 constexpr int kPartialSize = kDim + 2;
+// Padding shifts adjacent token rows across LDS banks during P * V.
+constexpr int kLdsStride = kDim + 8;
 
 int decode_splits(int batch, int kv_heads, int length) {
     const int tiles = (length + kTile - 1) / kTile;
@@ -76,6 +78,31 @@ __device__ Packed load4(const Word* base, int64_t stride) {
     return packed;
 }
 
+__device__ __forceinline__ void stage_kv(Word* tile, const Word* input, Layout strides,
+                         int page, int first, int head, int count) {
+    constexpr int copy_width = 8;
+    constexpr int chunks_per_row = kDim / copy_width;
+    for (int chunk = threadIdx.x; chunk < kTile * chunks_per_row; chunk += blockDim.x) {
+        const int token = chunk / chunks_per_row;
+        const int dim = (chunk % chunks_per_row) * copy_width;
+        Word* dst = tile + token * kLdsStride + dim;
+        const Word* src = token < count
+            ? input + strides.offset(page, first + token, head) + dim * strides.dim
+            : nullptr;
+        if (src && strides.dim == 1) {
+            void* aligned_dst = __builtin_assume_aligned(dst, 16);
+            if ((reinterpret_cast<uintptr_t>(src) & 15u) == 0) {
+                __builtin_memcpy(aligned_dst, __builtin_assume_aligned(src, 16), copy_width * sizeof(Word));
+            } else {
+                __builtin_memcpy(aligned_dst, src, copy_width * sizeof(Word));
+            }
+        } else {
+            #pragma unroll
+            for (int i = 0; i < copy_width; ++i) dst[i] = src ? src[i * strides.dim] : 0;
+        }
+    }
+}
+
 __device__ float row_max(float x) {
     #pragma unroll
     for (int shift = 8; shift != 0; shift /= 2) x = fmaxf(x, __shfl_xor(x, shift, 16));
@@ -96,7 +123,8 @@ __device__ Fragment mfma(Packed a, Packed b, Fragment c) {
 template<bool Causal, bool Count>
 __global__ void attention_kernel(Attention args) {
     constexpr int waves = Causal ? 2 : 1;
-    __shared__ Word weights[waves][kMatrix][kTile];
+    alignas(16) __shared__ Word kv_tile[kTile][kLdsStride];
+    alignas(8) __shared__ Word weights[waves][kMatrix][kTile];
     __shared__ int wave_keep[waves];
     const int wave = threadIdx.x / kWave;
     const int lane = threadIdx.x % kWave;
@@ -149,18 +177,15 @@ __global__ void attention_kernel(Attention args) {
         const int page = Causal ? b
             : args.pages[b * args.page_batch + tile * args.page_token];
         const int key_start = Causal ? token_first : 0;
+        stage_kv(&kv_tile[0][0], args.k, args.k_layout, page, key_start, kv_head, key_count);
+        __syncthreads();
         Fragment score[kTile / kMatrix] = {};
         #pragma unroll
         for (int key_block = 0; key_block < kTile / kMatrix; ++key_block) {
-            const int key = key_block * kMatrix + col;
+            const Word* key_row = kv_tile[key_block * kMatrix + col];
             #pragma unroll
             for (int d = 0; d < kDim / kMatrix; ++d) {
-                Packed key_fragment = {};
-                if (key < key_count) {
-                    const Word* k_row = args.k + args.k_layout.offset(page, key_start + key, kv_head);
-                    key_fragment = load4(k_row + (d * kMatrix + row_first) * args.k_layout.dim,
-                                         args.k_layout.dim);
-                }
+                const Packed key_fragment = load4(key_row + d * kMatrix + row_first, 1);
                 score[key_block] = mfma(query[d], key_fragment, score[key_block]);
             }
         }
@@ -187,7 +212,10 @@ __global__ void attention_kernel(Attention args) {
             keep |= tile_max[row] != -INFINITY &&
                     (threshold == -INFINITY || tile_max[row] - seen[row] >= threshold);
         }
-        if (seed_only) continue;
+        if (seed_only) {
+            __syncthreads();
+            continue;
+        }
 
         const int valid_rows = Causal ? max(0, q_count - max(0, token_first - q_first)) : q_count;
         bool keep_group = true;
@@ -234,6 +262,8 @@ __global__ void attention_kernel(Attention args) {
         }
         __syncthreads();
 
+        stage_kv(&kv_tile[0][0], args.v, args.v_layout, page, key_start, kv_head, key_count);
+        __syncthreads();
         if (valid_rows > 0) {
             #pragma unroll
             for (int key_block = 0; key_block < kTile / kMatrix; ++key_block) {
@@ -241,16 +271,10 @@ __global__ void attention_kernel(Attention args) {
                 const Packed probability = load4(&weights[wave][col][key_first], 1);
                 #pragma unroll
                 for (int d = 0; d < kDim / kMatrix; ++d) {
-                    Packed values = {};
+                    Packed values;
                     #pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        if (key_first + j < key_count) {
-                            const auto v_offset = args.v_layout.offset(
-                                page, key_start + key_first + j, kv_head);
-                            values[j] = static_cast<short>(
-                                args.v[v_offset + (d * kMatrix + col) * args.v_layout.dim]);
-                        }
-                    }
+                    for (int j = 0; j < 4; ++j)
+                        values[j] = static_cast<short>(kv_tile[key_first + j][d * kMatrix + col]);
                     output[d] = mfma(probability, values, output[d]);
                 }
             }
