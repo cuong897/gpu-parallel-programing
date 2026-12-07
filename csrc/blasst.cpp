@@ -1,184 +1,399 @@
-// Final Project: Sparse Attention with BLASST -- STARTER CODE
-//
-// This file is the libtorch twin of baselines/torch_blasst.py. It is correct and
-// exactly as fast as the official PyTorch baseline: it computes every tile and
-// then masks the skipped ones.
-//
-// YOUR JOB: replace the bodies of blasst_decode() and blasst_prefill() with HIP
-// kernels that really skip work. Rules:
-//   * Only edit files in csrc/. setup.py compiles every csrc/*.cpp, so you may add
-//     more .cpp files and headers (#include them). Keep exactly one PYBIND11_MODULE.
-//   * No 3rd-party kernels or libraries (AITER, CK, rocBLAS, torch ops ...).
-//     torch::empty / torch::empty_like / torch::zeros are the only torch calls allowed.
-//   * blasst_config() must describe what your kernels actually do. The grader
-//     emulates exactly that configuration (see blasst_ref.py for the semantics).
-//   * If `stats` is given, add (#skipped row-tiles, #total row-tiles) into it.
-//     It is None in timed runs: keep the counting off the hot path.
-
 #include <torch/extension.h>
+#include <c10/core/DeviceGuard.h>
 #include <hip/hip_runtime.h>
+#if __has_include(<ATen/hip/impl/HIPStreamMasqueradingAsCUDA.h>)
+#include <ATen/hip/impl/HIPStreamMasqueradingAsCUDA.h>
+#else
+#include <c10/hip/HIPStream.h>
+#endif
 
+#include <algorithm>
 #include <cmath>
-#include <limits>
+#include <cstdint>
 
+namespace {
 using torch::Tensor;
-namespace F = torch::nn::functional;
-using torch::indexing::Slice;
-using torch::indexing::None;
+using Word = unsigned short;
+using Packed = short __attribute__((ext_vector_type(4)));
+using Fragment = float __attribute__((ext_vector_type(4)));
+constexpr int kDim = 128;
+constexpr int kWave = 64;
+constexpr int kMatrix = 16;
+constexpr int kTile = 64;
+constexpr int kPrefillRows = 32;
+constexpr int kPartialSize = kDim + 2;
 
-static constexpr double kNegInf = -std::numeric_limits<double>::infinity();
-
-// ---------------------------------------------------------------------------
-// Configuration: what granularity your kernels skip at. Keep it in sync!
-// ---------------------------------------------------------------------------
-static constexpr int64_t kDecodeBc = 64;
-static constexpr bool kDecodeGroupHeads = true;
-static constexpr bool kDecodeSeedFirstTile = false;
-static constexpr int64_t kPrefillBr = 128;
-static constexpr int64_t kPrefillBc = 64;
-static constexpr int64_t kPrefillVoteRows = 128;
-
-static int64_t decode_num_splits(int64_t B, int64_t Hq, int64_t Hkv, int64_t L) {
-    return 1;
+int decode_splits(int batch, int kv_heads, int length) {
+    const int tiles = (length + kTile - 1) / kTile;
+    return std::max(1, std::min((416 + batch * kv_heads - 1) / (batch * kv_heads),
+                               std::min(64, tiles / 8)));
 }
 
-py::dict blasst_config(int64_t B, int64_t Hq, int64_t Hkv, int64_t L) {
-    py::dict dec, pre, cfg;
-    dec["Bc"] = kDecodeBc;
-    dec["group_heads"] = kDecodeGroupHeads;
-    dec["num_splits"] = decode_num_splits(B, Hq, Hkv, L);
-    dec["seed_first_tile"] = kDecodeSeedFirstTile;
-    pre["Br"] = kPrefillBr;
-    pre["Bc"] = kPrefillBc;
-    pre["vote_rows"] = kPrefillVoteRows;
-    cfg["decode"] = dec;
-    cfg["prefill"] = pre;
-    return cfg;
+struct Layout {
+    int64_t batch;
+    int64_t token;
+    int64_t head;
+    int64_t dim;
+
+    __device__ int64_t offset(int b, int t, int h) const {
+        return b * batch + t * token + h * head;
+    }
+};
+
+Layout layout(const Tensor& tensor) {
+    if (tensor.dim() == 3) {
+        return {tensor.stride(0), 0, tensor.stride(1), tensor.stride(2)};
+    }
+    return {tensor.stride(0), tensor.stride(1), tensor.stride(2), tensor.stride(3)};
 }
 
-// ---------------------------------------------------------------------------
-// Decode: q [B, Hq, D], k/v_cache [num_pages, page, Hkv, D], block_tables [B, max_pages]
-// ---------------------------------------------------------------------------
-Tensor blasst_decode(const Tensor& q, const Tensor& k_cache, const Tensor& v_cache,
-                     const Tensor& block_tables, const Tensor& seq_lens, double scale,
-                     double threshold_scale_factor, c10::optional<Tensor> stats) {
-    const int64_t B = q.size(0), Hq = q.size(1), D = q.size(2);
-    const int64_t P = k_cache.size(1), Hkv = k_cache.size(2), G = Hq / Hkv;
-    const int64_t Lmax = block_tables.size(1) * P;
-    const int64_t Bc = kDecodeBc;
-    const int64_t ns = decode_num_splits(B, Hq, Hkv, Lmax);
-    const int64_t unit = kDecodeGroupHeads ? G : 1;
+struct Attention {
+    const Word *q, *k, *v;
+    Word* output;
+    Layout q_layout, k_layout, v_layout, out_layout;
+    const int *pages, *lengths;
+    int64_t page_batch, page_token, length_stride;
+    int query_heads, kv_heads, length, splits;
+    float scale, threshold;
+    float* partial;
+    unsigned long long* stats;
+    int64_t stats_stride;
+};
 
-    // Gather pages -> [B, Lmax, Hkv, D]
-    Tensor idx = block_tables.reshape({-1}).to(torch::kLong);
-    Tensor k = k_cache.index_select(0, idx).view({B, Lmax, Hkv, D});
-    Tensor v = v_cache.index_select(0, idx).view({B, Lmax, Hkv, D});
-    Tensor pos = torch::arange(Lmax, q.options().dtype(torch::kLong));
-    Tensor valid = pos.unsqueeze(0) < seq_lens.unsqueeze(1);           // [B, Lmax]
-    v = v.masked_fill(valid.logical_not().view({B, Lmax, 1, 1}), 0);   // unused pages hold NaN
+__device__ Word to_bf16(float x) {
+    unsigned bits = __float_as_uint(x);
+    return static_cast<Word>((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
 
-    // Scores [B, Hkv, G, Lmax] in fp32
-    Tensor S = torch::einsum("bhgd,blhd->bhgl", {q.view({B, Hkv, G, D}).to(torch::kFloat),
-                                                 k.to(torch::kFloat)}) * scale;
-    S = S.masked_fill(valid.logical_not().view({B, 1, 1, Lmax}), kNegInf);
-
-    // Tile max and running max
-    const int64_t T = (Lmax + Bc - 1) / Bc;
-    Tensor Sp = F::pad(S, F::PadFuncOptions({0, T * Bc - Lmax}).value(kNegInf));
-    Tensor m_tile = std::get<0>(Sp.view({B, Hkv, G, T, Bc}).max(-1));  // [B, Hkv, G, T]
-    Tensor T_b = (seq_lens.to(torch::kLong) + Bc - 1).div(Bc, "floor"); // [B]
-    Tensor tps = (T_b + ns - 1).div(ns, "floor");
-    Tensor tile = torch::arange(T, T_b.options());
-    Tensor split_id = tile.unsqueeze(0).div(tps.unsqueeze(1), "floor"); // [B, T]
-    Tensor tile_valid = tile.unsqueeze(0) < T_b.unsqueeze(1);           // [B, T]
-
-    Tensor m_run;
-    if (ns == 1) {
-        m_run = std::get<0>(torch::cummax(m_tile, -1));
+__device__ Packed load4(const Word* base, int64_t stride) {
+    Packed packed;
+    if (stride == 1) {
+        __builtin_memcpy(&packed, base, sizeof(packed));
     } else {
-        m_run = torch::full_like(m_tile, kNegInf);
-        for (int64_t s = 0; s < ns; ++s) {
-            Tensor sel = (split_id == s).view({B, 1, 1, T});
-            Tensor cm = std::get<0>(torch::cummax(m_tile.masked_fill(sel.logical_not(), kNegInf), -1));
-            m_run = torch::where(sel, cm, m_run);
-        }
-        if (kDecodeSeedFirstTile) {
-            Tensor later = (split_id > 0).view({B, 1, 1, T});
-            m_run = torch::where(later, torch::maximum(m_run, m_tile.narrow(-1, 0, 1)), m_run);
-        }
+        for (int i = 0; i < 4; ++i) packed[i] = static_cast<short>(base[i * stride]);
     }
-
-    // Skip vote: lambda = a / seq_len (a = threshold_scale_factor). A sequence with lambda >= 1 (ln >= 0) is dense.
-    Tensor row_skip;
-    if (threshold_scale_factor == 0.0) {
-        row_skip = torch::zeros({B, Hq / unit, T}, q.options().dtype(torch::kBool));
-    } else {
-        Tensor lnl = torch::log(threshold_scale_factor / seq_lens.to(torch::kFloat)).view({B, 1, 1, 1});
-        lnl = lnl.masked_fill(lnl >= 0, kNegInf);
-        row_skip = (m_tile - m_run) < lnl;
-        row_skip = row_skip.view({B, Hq / unit, unit, T}).all(2);
-    }
-    row_skip = row_skip.logical_and(tile_valid.unsqueeze(1));            // [B, units, T]
-    if (stats.has_value()) {
-        Tensor add = torch::stack({row_skip.sum() * unit, T_b.sum() * Hq});
-        stats->add_(add.to(stats->dtype()));
-    }
-
-    Tensor drop = row_skip.repeat_interleave(unit, 1).repeat_interleave(Bc, -1)
-                      .index({Slice(), Slice(), Slice(None, Lmax)});
-    S = S.masked_fill(drop.view({B, Hkv, G, Lmax}), kNegInf);
-    Tensor Pm = torch::softmax(S, -1).to(q.scalar_type());
-    Tensor out = torch::einsum("bhgl,blhd->bhgd", {Pm, v});
-    return out.reshape({B, Hq, D});
+    return packed;
 }
 
-// ---------------------------------------------------------------------------
-// Prefill (causal, contiguous): q [B, L, Hq, D], k/v [B, L, Hkv, D]
-// ---------------------------------------------------------------------------
-Tensor blasst_prefill(const Tensor& q, const Tensor& k, const Tensor& v, double scale,
-                      double threshold_scale_factor, c10::optional<Tensor> stats) {
-    const int64_t B = q.size(0), L = q.size(1), Hq = q.size(2), D = q.size(3);
-    const int64_t Hkv = k.size(2), G = Hq / Hkv;
-    const int64_t Bc = kPrefillBc, vr = kPrefillVoteRows;
-    // lambda = a / L; a == 0 or lambda >= 1 means dense
-    const double lnl = (threshold_scale_factor > 0.0 && threshold_scale_factor < double(L))
-                           ? std::log(threshold_scale_factor / double(L)) : kNegInf;
-    const int64_t row_chunk = std::max<int64_t>(vr, 1024 / vr * vr);
-    Tensor out = torch::empty_like(q);
-    Tensor skipped = torch::zeros({}, q.options().dtype(torch::kLong));
-    Tensor total = torch::zeros({}, q.options().dtype(torch::kLong));
-    auto lopts = q.options().dtype(torch::kLong);
+__device__ float row_max(float x) {
+    for (int shift = 8; shift != 0; shift /= 2) x = fmaxf(x, __shfl_xor(x, shift, 16));
+    return x;
+}
 
-    for (int64_t b = 0; b < B; ++b) {
-        for (int64_t r0 = 0; r0 < L; r0 += row_chunk) {
-            const int64_t r1 = std::min(L, r0 + row_chunk);
-            const int64_t R = r1 - r0, N = r1;
-            const int64_t Rp = (R + vr - 1) / vr * vr;
-            const int64_t T = (N + Bc - 1) / Bc;
-            Tensor qc = q[b].narrow(0, r0, R).view({R, Hkv, G, D}).to(torch::kFloat);
-            Tensor kc = k[b].narrow(0, 0, N).to(torch::kFloat);
-            Tensor S = torch::einsum("rhgd,nhd->hgrn", {qc, kc}) * scale;   // [Hkv, G, R, N]
-            Tensor causal = torch::arange(N, lopts).unsqueeze(0) > torch::arange(r0, r1, lopts).unsqueeze(1);
-            S = S.masked_fill(causal, kNegInf);
-            Tensor Sp = F::pad(S, F::PadFuncOptions({0, T * Bc - N, 0, Rp - R}).value(kNegInf));
-            Tensor m_tile = std::get<0>(Sp.view({Hkv, G, Rp, T, Bc}).max(-1)); // [Hkv, G, Rp, T]
-            Tensor m_run = std::get<0>(torch::cummax(m_tile, -1));
-            Tensor row_valid = m_tile > kNegInf;
-            Tensor row_skip = ((m_tile - m_run) < lnl).logical_or(row_valid.logical_not());
-            Tensor unit_skip = row_skip.view({Hkv, G, Rp / vr, vr, T}).all(3);
-            Tensor unit_rows = unit_skip.repeat_interleave(vr, 2);           // [Hkv, G, Rp, T]
-            if (stats.has_value()) {
-                total += row_valid.sum();
-                skipped += row_valid.logical_and(unit_rows).sum();
+__device__ float row_sum(float x) {
+    for (int shift = 8; shift != 0; shift /= 2) x += __shfl_xor(x, shift, 16);
+    return x;
+}
+
+__device__ Fragment mfma(Packed a, Packed b, Fragment c) {
+    return __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(a, b, c, 0, 0, 0);
+}
+
+// One wave handles up to 16 rows. Prefill pairs two waves for its shared vote.
+template<bool Causal, bool Count>
+__global__ void attention_kernel(Attention args) {
+    constexpr int waves = Causal ? 2 : 1;
+    __shared__ Word weights[waves][kMatrix][kTile];
+    __shared__ int wave_keep[waves];
+    __shared__ int wave_rows[waves];
+    const int wave = threadIdx.x / kWave;
+    const int lane = threadIdx.x % kWave;
+    const int col = lane % kMatrix;
+    const int row_first = (lane / kMatrix) * 4;
+    const int b = blockIdx.y;
+    const int group_size = args.query_heads / args.kv_heads;
+    const int group_rows = group_size <= kMatrix ? group_size : 1;
+    const int q_head = Causal ? blockIdx.x : blockIdx.x * group_rows;
+    const int kv_head = q_head / group_size;
+    const int length = Causal ? args.length : args.lengths[b * args.length_stride];
+    const int query_block = static_cast<int>(blockIdx.z);
+    const int q_first = Causal ? query_block * kPrefillRows + wave * kMatrix : 0;
+    const int q_count = Causal ? max(0, min(kMatrix, length - q_first)) : group_rows;
+    const int split = Causal ? 0 : query_block;
+    const int tile_count = (length + kTile - 1) / kTile;
+    const int tiles_per_split = (tile_count + args.splits - 1) / args.splits;
+    const int tile_first = split * tiles_per_split;
+    const int tile_end = Causal ? min(tile_count, (query_block * kPrefillRows +
+                        kPrefillRows + kTile - 1) / kTile)
+                       : min(tile_count, tile_first + tiles_per_split);
+    // The seed tile only supplies a maximum for voting in later decode splits.
+    const bool seed = !Causal && split > 0 && tile_first < tile_end &&
+                      args.threshold > 0 && args.threshold < length;
+    const float threshold = args.threshold > 0 && args.threshold < length
+                          ? logf(args.threshold / length) : -INFINITY;
+
+    Packed query[kDim / kMatrix] = {};
+    if (col < q_count) {
+        const Word* q_row = args.q + args.q_layout.offset(
+            b, Causal ? q_first + col : 0, Causal ? q_head : q_head + col);
+        for (int d = 0; d < kDim / kMatrix; ++d)
+            query[d] = load4(q_row + (d * kMatrix + row_first) * args.q_layout.dim,
+                             args.q_layout.dim);
+    }
+
+    Fragment seen = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
+    Fragment maximum = seen;
+    Fragment denominator = {};
+    Fragment output[kDim / kMatrix] = {};
+    unsigned skipped = 0;
+    unsigned total = 0;
+
+    for (int loop = tile_first - int(seed); loop < tile_end; ++loop) {
+        const bool seed_only = loop < tile_first;
+        const int tile = seed_only ? 0 : loop;
+        const int token_first = tile * kTile;
+        const int key_count = min(kTile, length - token_first);
+        const int page = Causal ? b
+            : args.pages[b * args.page_batch + tile * args.page_token];
+        const int key_start = Causal ? token_first : 0;
+        Fragment score[kTile / kMatrix] = {};
+        for (int key_block = 0; key_block < kTile / kMatrix; ++key_block) {
+            const int key = key_block * kMatrix + col;
+            for (int d = 0; d < kDim / kMatrix; ++d) {
+                Packed key_fragment = {};
+                if (key < key_count) {
+                    const Word* k_row = args.k + args.k_layout.offset(page, key_start + key, kv_head);
+                    key_fragment = load4(k_row + (d * kMatrix + row_first) * args.k_layout.dim,
+                                         args.k_layout.dim);
+                }
+                score[key_block] = mfma(query[d], key_fragment, score[key_block]);
             }
-            Tensor drop = unit_rows.narrow(2, 0, R).repeat_interleave(Bc, -1).narrow(-1, 0, N);
-            S = S.masked_fill(drop, kNegInf);
-            Tensor Pm = torch::softmax(S, -1).to(q.scalar_type());
-            out[b].narrow(0, r0, R).copy_(
-                torch::einsum("hgrn,nhd->rhgd", {Pm, v[b].narrow(0, 0, N)}).reshape({R, Hq, D}));
+        }
+
+        Fragment tile_max;
+        bool keep = false;
+        for (int row = 0; row < 4; ++row) {
+            const int query_row = row_first + row;
+            float best = -INFINITY;
+            for (int key_block = 0; key_block < kTile / kMatrix; ++key_block) {
+                const int key = key_block * kMatrix + col;
+                float x = -INFINITY;
+                if (query_row < q_count && key < key_count &&
+                    (!Causal || token_first + key <= q_first + query_row)) {
+                    x = score[key_block][row] * args.scale;
+                }
+                score[key_block][row] = x;
+                best = fmaxf(best, x);
+            }
+            tile_max[row] = row_max(best);
+            seen[row] = fmaxf(seen[row], tile_max[row]);
+            keep |= tile_max[row] != -INFINITY &&
+                    (threshold == -INFINITY || tile_max[row] - seen[row] >= threshold);
+        }
+        if (seed_only) continue;
+
+        const int valid_rows = Causal ? max(0, q_count - max(0, token_first - q_first)) : q_count;
+        const int keep_wave = __any(keep);
+        if (lane == 0) {
+            wave_keep[wave] = keep_wave;
+            if constexpr (Count) wave_rows[wave] = valid_rows;
+        }
+        __syncthreads();
+        const bool keep_group = wave_keep[0] || (Causal && wave_keep[waves - 1]);
+        if constexpr (Count) {
+            if (threadIdx.x == 0) {
+                const int rows = wave_rows[0] + (Causal ? wave_rows[waves - 1] : 0);
+                total += rows;
+                if (!keep_group) skipped += rows;
+            }
+        }
+        if (!keep_group) {
+            __syncthreads();
+            continue;
+        }
+
+        for (int row = 0; row < 4; ++row) {
+            const float next = fmaxf(maximum[row], tile_max[row]);
+            const float alpha = denominator[row] == 0.f ? 0.f : expf(maximum[row] - next);
+            float sum = 0.f;
+            for (int key_block = 0; key_block < kTile / kMatrix; ++key_block) {
+                const float x = score[key_block][row];
+                const float p = x != -INFINITY ? expf(x - next) : 0.f;
+                sum += p;
+                weights[wave][row_first + row][key_block * kMatrix + col] = to_bf16(p);
+            }
+            denominator[row] = denominator[row] * alpha + row_sum(sum);
+            maximum[row] = next;
+            for (int d = 0; d < kDim / kMatrix; ++d) output[d][row] *= alpha;
+        }
+        __syncthreads();
+
+        if (valid_rows > 0) {
+            for (int key_block = 0; key_block < kTile / kMatrix; ++key_block) {
+                const int key_first = key_block * kMatrix + row_first;
+                const Packed probability = load4(&weights[wave][col][key_first], 1);
+                for (int d = 0; d < kDim / kMatrix; ++d) {
+                    Packed values = {};
+                    for (int j = 0; j < 4; ++j) {
+                        if (key_first + j < key_count) {
+                            const auto v_offset = args.v_layout.offset(
+                                page, key_start + key_first + j, kv_head);
+                            values[j] = static_cast<short>(
+                                args.v[v_offset + (d * kMatrix + col) * args.v_layout.dim]);
+                        }
+                    }
+                    output[d] = mfma(probability, values, output[d]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    for (int row = 0; row < 4; ++row) {
+        const int query_row = row_first + row;
+        if (query_row >= q_count) break;
+        const int h = Causal ? q_head : q_head + query_row;
+        if (!Causal && args.splits > 1) {
+            float* state = args.partial +
+                ((static_cast<int64_t>(b) * args.query_heads + h) * args.splits + split) * kPartialSize;
+            if (col == 0) {
+                state[kDim] = maximum[row];
+                state[kDim + 1] = denominator[row];
+            }
+            for (int d = 0; d < kDim / kMatrix; ++d) state[d * kMatrix + col] = output[d][row];
+        } else {
+            Word* out_row = args.output + args.out_layout.offset(b, Causal ? q_first + query_row : 0, h);
+            const float reciprocal = denominator[row] > 0 ? 1.f / denominator[row] : 0.f;
+            for (int d = 0; d < kDim / kMatrix; ++d)
+                out_row[(d * kMatrix + col) * args.out_layout.dim] = to_bf16(output[d][row] * reciprocal);
         }
     }
-    if (stats.has_value()) stats->add_(torch::stack({skipped, total}).to(stats->dtype()));
+    if constexpr (Count) {
+        if (threadIdx.x == 0) {
+            atomicAdd(args.stats, static_cast<unsigned long long>(skipped));
+            atomicAdd(args.stats + args.stats_stride, static_cast<unsigned long long>(total));
+        }
+    }
+}
+
+__global__ void merge_decode(Attention args) {
+    const int h = blockIdx.x;
+    const int b = blockIdx.y;
+    const int d = threadIdx.x;
+    const float* row = args.partial +
+                       (static_cast<int64_t>(b) * args.query_heads + h) * args.splits * kPartialSize;
+    __shared__ float factors[64];
+    __shared__ float reciprocal;
+    if (d == 0) {
+        float maximum = -INFINITY;
+        for (int s = 0; s < args.splits; ++s) maximum = fmaxf(maximum, row[s * kPartialSize + kDim]);
+        float denominator = 0;
+        for (int s = 0; s < args.splits; ++s) {
+            const float* split = row + s * kPartialSize;
+            factors[s] = split[kDim + 1] > 0 ? expf(split[kDim] - maximum) : 0.f;
+            denominator += factors[s] * split[kDim + 1];
+        }
+        reciprocal = denominator > 0 ? 1.f / denominator : 0.f;
+    }
+    __syncthreads();
+    float output = 0.f;
+    for (int s = 0; s < args.splits; ++s) output += factors[s] * row[s * kPartialSize + d];
+    args.output[args.out_layout.offset(b, 0, h) + d * args.out_layout.dim] = to_bf16(output * reciprocal);
+}
+
+hipStream_t current_stream() {
+#if __has_include(<ATen/hip/impl/HIPStreamMasqueradingAsCUDA.h>)
+    return c10::hip::getCurrentHIPStreamMasqueradingAsCUDA().stream();
+#else
+    return c10::hip::getCurrentHIPStream().stream();
+#endif
+}
+
+void check_launch() {
+    const auto status = hipGetLastError();
+    TORCH_CHECK(status == hipSuccess, "BLASST HIP kernel launch failed: ", hipGetErrorString(status));
+}
+
+Attention make_args(const Tensor& q, const Tensor& k, const Tensor& v, Tensor& out,
+                    double scale, double threshold, const c10::optional<Tensor>& stats) {
+    Attention args{};
+    args.q = reinterpret_cast<const Word*>(q.data_ptr<c10::BFloat16>());
+    args.k = reinterpret_cast<const Word*>(k.data_ptr<c10::BFloat16>());
+    args.v = reinterpret_cast<const Word*>(v.data_ptr<c10::BFloat16>());
+    args.output = reinterpret_cast<Word*>(out.data_ptr<c10::BFloat16>());
+    args.q_layout = layout(q);
+    args.k_layout = layout(k);
+    args.v_layout = layout(v);
+    args.out_layout = layout(out);
+    args.query_heads = q.size(-2);
+    args.kv_heads = k.size(-2);
+    args.scale = scale;
+    args.threshold = threshold;
+    args.splits = 1;
+    if (stats) {
+        args.stats = reinterpret_cast<unsigned long long*>(stats->data_ptr<int64_t>());
+        args.stats_stride = stats->stride(0);
+    }
+    return args;
+}
+} // namespace
+
+py::dict blasst_config(int64_t batch, int64_t query_heads, int64_t kv_heads, int64_t length) {
+    py::dict decode, prefill, config;
+    const int splits = decode_splits(batch, kv_heads, length);
+    decode["Bc"] = kTile;
+    decode["group_heads"] = query_heads / kv_heads <= kMatrix;
+    decode["num_splits"] = splits;
+    decode["seed_first_tile"] = splits > 1;
+    prefill["Br"] = kPrefillRows;
+    prefill["Bc"] = kTile;
+    prefill["vote_rows"] = kPrefillRows;
+    config["decode"] = decode;
+    config["prefill"] = prefill;
+    return config;
+}
+
+Tensor blasst_decode(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& pages,
+                     const Tensor& lengths, double scale, double threshold, c10::optional<Tensor> stats) {
+    TORCH_CHECK(q.size(-1) == kDim && k.size(1) == kTile, "BLASST decode requires D=128 and 64-token pages");
+    const c10::DeviceGuard guard(q.device());
+    Tensor out = torch::empty_like(q);
+    Attention args = make_args(q, k, v, out, scale, threshold, stats);
+    if (q.size(0) == 0) return out;
+    args.pages = pages.data_ptr<int>();
+    args.lengths = lengths.data_ptr<int>();
+    args.page_batch = pages.stride(0);
+    args.page_token = pages.stride(1);
+    args.length_stride = lengths.stride(0);
+    args.splits = decode_splits(q.size(0), args.kv_heads, pages.size(1) * kTile);
+    const int groups = args.query_heads / args.kv_heads <= kMatrix ? args.kv_heads : args.query_heads;
+    Tensor partial;
+    if (args.splits > 1) {
+        partial = torch::empty({q.size(0), args.query_heads, args.splits, kPartialSize},
+                               q.options().dtype(torch::kFloat32));
+        args.partial = partial.data_ptr<float>();
+    }
+    const dim3 grid(groups, q.size(0), args.splits);
+    const auto stream = current_stream();
+    if (stats) {
+        hipLaunchKernelGGL((attention_kernel<false, true>), grid, dim3(kWave), 0, stream, args);
+    } else {
+        hipLaunchKernelGGL((attention_kernel<false, false>), grid, dim3(kWave), 0, stream, args);
+    }
+    check_launch();
+    if (args.splits > 1) {
+        hipLaunchKernelGGL(merge_decode, dim3(args.query_heads, q.size(0)), dim3(kDim), 0, stream, args);
+        check_launch();
+    }
+    return out;
+}
+
+Tensor blasst_prefill(const Tensor& q, const Tensor& k, const Tensor& v, double scale,
+                      double threshold, c10::optional<Tensor> stats) {
+    TORCH_CHECK(q.size(-1) == kDim, "BLASST prefill requires D=128");
+    const c10::DeviceGuard guard(q.device());
+    Tensor out = torch::empty_like(q);
+    Attention args = make_args(q, k, v, out, scale, threshold, stats);
+    args.length = q.size(1);
+    if (q.size(0) == 0 || args.length == 0) return out;
+    const dim3 grid(args.query_heads, q.size(0), (args.length + kPrefillRows - 1) / kPrefillRows);
+    const auto stream = current_stream();
+    if (stats) {
+        hipLaunchKernelGGL((attention_kernel<true, true>), grid, dim3(2 * kWave), 0, stream, args);
+    } else {
+        hipLaunchKernelGGL((attention_kernel<true, false>), grid, dim3(2 * kWave), 0, stream, args);
+    }
+    check_launch();
     return out;
 }
 
