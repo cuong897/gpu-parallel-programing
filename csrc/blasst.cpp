@@ -30,16 +30,15 @@ constexpr int kMaxSplits = 128;
 // Padding shifts adjacent token rows across LDS banks during P * V.
 constexpr int kLdsStride = kDim + 8;
 
-int decode_splits(int batch, int query_heads, int kv_heads, int length) {
+int decode_splits(int batch, int query_heads, int kv_heads) {
     if (batch == 0 || kv_heads == 0) return 1;
     const int groups = batch * kv_heads;
     const int ratio = query_heads / kv_heads;
     // Small batches need more splits per KV group to fill the GPU.
     const int split_budget = ratio > 4 && groups >= 256 ? 6 * groups
         : (groups <= 32 ? 576 : (ratio <= 4 ? 4096 : 1792));
-    const int tiles = ((length + kTile - 1) / kTile) * (kTile / kDecodeTile);
-    return std::max(1, std::min((split_budget + groups - 1) / groups,
-                               std::min(kMaxSplits, tiles / 8)));
+    // Score boundaries must be independent of spare block-table capacity.
+    return std::clamp((split_budget + groups - 1) / groups, 1, kMaxSplits);
 }
 
 struct Layout {
@@ -504,9 +503,16 @@ void attention_kernel(Attention args) {
                 #pragma unroll
                 for (int key_block = 0; key_block < tile_size / kMatrix; ++key_block) {
                     const float x = score[key_block][row];
-                    const float p = Causal
-                        ? __builtin_amdgcn_exp2f(Dense ? fmaf(x, args.scale, -exp_base) : x - exp_base)
-                        : (x != -INFINITY ? __builtin_amdgcn_exp2f(x - next) : 0.f);
+                    float p;
+                    if constexpr (Causal && Dense) {
+                        #pragma clang fp contract(off)
+                        // Match the rounding of the scaled maximum before subtracting it.
+                        p = __builtin_amdgcn_exp2f(x * args.scale - exp_base);
+                    } else if constexpr (Causal) {
+                        p = __builtin_amdgcn_exp2f(x - exp_base);
+                    } else {
+                        p = x != -INFINITY ? __builtin_amdgcn_exp2f(x - next) : 0.f;
+                    }
                     sum += p;
                     // For nonnegative probabilities, round to nearest, with ties upward.
                     const Word probability = Causal && Dense
@@ -666,9 +672,9 @@ Attention make_args(const Tensor& q, const Tensor& k, const Tensor& v, Tensor& o
 }
 } // namespace
 
-py::dict blasst_config(int64_t batch, int64_t query_heads, int64_t kv_heads, int64_t length) {
+py::dict blasst_config(int64_t batch, int64_t query_heads, int64_t kv_heads, int64_t /*length*/) {
     py::dict decode, prefill, config;
-    const int splits = decode_splits(batch, query_heads, kv_heads, length);
+    const int splits = decode_splits(batch, query_heads, kv_heads);
     decode["Bc"] = kDecodeTile;
     decode["group_heads"] = query_heads / kv_heads <= kMatrix;
     decode["num_splits"] = splits;
@@ -695,7 +701,7 @@ Tensor blasst_decode(const Tensor& q, const Tensor& k, const Tensor& v, const Te
     args.page_batch = pages.stride(0);
     args.page_token = pages.stride(1);
     args.length_stride = lengths.stride(0);
-    args.splits = decode_splits(q.size(0), args.query_heads, args.kv_heads, pages.size(1) * kTile);
+    args.splits = decode_splits(q.size(0), args.query_heads, args.kv_heads);
     const int groups = args.query_heads / args.kv_heads <= kMatrix ? args.kv_heads : args.query_heads;
     Tensor partial;
     if (args.splits > 1) {
