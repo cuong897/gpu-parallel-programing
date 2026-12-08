@@ -35,7 +35,8 @@ int decode_splits(int batch, int query_heads, int kv_heads, int length) {
     const int groups = batch * kv_heads;
     const int ratio = query_heads / kv_heads;
     // Small batches need more splits per KV group to fill the GPU.
-    const int split_budget = groups <= 32 ? 576 : (ratio <= 4 ? 4096 : 1792);
+    const int split_budget = ratio > 4 && groups >= 256 ? 6 * groups
+        : (groups <= 32 ? 576 : (ratio <= 4 ? 4096 : 1792));
     const int tiles = ((length + kTile - 1) / kTile) * (kTile / kDecodeTile);
     return std::max(1, std::min((split_budget + groups - 1) / groups,
                                std::min(kMaxSplits, tiles / 8)));
@@ -418,6 +419,9 @@ void attention_kernel(Attention args) {
             continue;
         }
 
+        if constexpr (!Causal) {
+            stage_kv<waves * kWave, tile_size>(value_tile, args.v, args.v_layout, page, key_start, kv_head, key_count);
+        }
         if (keep_group) {
             Fragment rescale;
             bool changed = false;
@@ -446,8 +450,6 @@ void attention_kernel(Attention args) {
         }
         if constexpr (Causal) {
             stage_packed_tile<waves * kWave, Tile>(value_tile, args.packed_values + packed_offset);
-        } else {
-            stage_kv<waves * kWave, tile_size>(value_tile, args.v, args.v_layout, page, key_start, kv_head, key_count);
         }
         __syncthreads();
         if (keep_group && valid_rows > 0) {
