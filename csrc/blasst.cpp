@@ -255,7 +255,7 @@ void attention_kernel(Attention args) {
     alignas(16) __shared__ Word kv_tile[tile_size][kLdsStride];
     alignas(16) __shared__ Word prefill_values[Causal ? tile_size * kDim : 1];
     Word* value_tile = Causal ? prefill_values : &kv_tile[0][0];
-    alignas(8) __shared__ Word weights[waves][kMatrix][tile_size + 8];
+    alignas(8) __shared__ Word weights[waves][kMatrix][tile_size + (Causal ? 4 : 8)];
     __shared__ int wave_keep[waves];
     const int wave = threadIdx.x / kWave;
     const int lane = threadIdx.x % kWave;
@@ -319,6 +319,13 @@ void attention_kernel(Attention args) {
             load_decode_keys<Tile>(keys, args, b, kv_head, length, seed ? 0 : tile_first, col, row_first);
         }
     }
+    if constexpr (Causal && Dense) {
+        if (tile_first < tile_end) {
+            const auto first_offset = ((static_cast<int64_t>(b) * args.kv_heads + kv_head)
+                                       * tile_count + tile_first) * kDim * Tile;
+            stage_packed_tile<waves * kWave, Tile>(&kv_tile[0][0], args.packed_keys + first_offset);
+        }
+    }
     for (int loop = tile_first - int(seed); loop < tile_end; ++loop) {
         const bool seed_only = loop < tile_first;
         const int tile = seed_only ? 0 : loop;
@@ -330,8 +337,13 @@ void attention_kernel(Attention args) {
         const auto packed_offset = ((static_cast<int64_t>(b) * args.kv_heads + kv_head)
                                     * tile_count + tile) * kDim * Tile;
         if constexpr (Causal) {
-            stage_packed_tile<waves * kWave, Tile>(&kv_tile[0][0], args.packed_keys + packed_offset);
+            if constexpr (!Dense) {
+                stage_packed_tile<waves * kWave, Tile>(&kv_tile[0][0], args.packed_keys + packed_offset);
+            }
             __syncthreads();
+        }
+        if constexpr (Causal && Dense) {
+            stage_packed_tile<waves * kWave, Tile>(value_tile, args.packed_values + packed_offset);
         }
         Fragment score[tile_size / kMatrix] = {};
         #pragma unroll
@@ -432,11 +444,14 @@ void attention_kernel(Attention args) {
                 const float alpha = raised_maximum ? __builtin_amdgcn_exp2f(maximum[row] - next) : 1.f;
                 rescale[row] = alpha;
                 changed |= raised_maximum;
+                // Use a finite exponent base for a fully masked row.
+                const float exp_base = Causal && next == -INFINITY ? 0.f : next;
                 float sum = 0.f;
                 #pragma unroll
                 for (int key_block = 0; key_block < tile_size / kMatrix; ++key_block) {
                     const float x = score[key_block][row];
-                    const float p = x != -INFINITY ? __builtin_amdgcn_exp2f(x - next) : 0.f;
+                    const float p = Causal ? __builtin_amdgcn_exp2f(x - exp_base)
+                        : (x != -INFINITY ? __builtin_amdgcn_exp2f(x - next) : 0.f);
                     sum += p;
                     weights[wave][row_first + row][key_block * kMatrix + col] = to_bf16(p);
                 }
@@ -448,10 +463,16 @@ void attention_kernel(Attention args) {
                 for (int d = 0; d < kDim / kMatrix; ++d) output[d] *= rescale;
             }
         }
-        if constexpr (Causal) {
+        if constexpr (Causal && !Dense) {
             stage_packed_tile<waves * kWave, Tile>(value_tile, args.packed_values + packed_offset);
         }
         __syncthreads();
+        if constexpr (Causal && Dense) {
+            if (loop + 1 < tile_end) {
+                stage_packed_tile<waves * kWave, Tile>(&kv_tile[0][0],
+                    args.packed_keys + packed_offset + kDim * Tile);
+            }
+        }
         if (keep_group && valid_rows > 0) {
             #pragma unroll
             for (int key_block = 0; key_block < tile_size / kMatrix; ++key_block) {
@@ -670,7 +691,10 @@ Tensor blasst_prefill(const Tensor& q, const Tensor& k, const Tensor& v, double 
     check_launch();
     hipLaunchKernelGGL((pack_prefill<kPrefillTile, true>), pack_grid, dim3(256), 0, stream, args);
     check_launch();
-    if (args.query_heads / args.kv_heads > 4 && (stats || args.prefill_log_threshold != -INFINITY)) {
+    if (!stats && args.prefill_log_threshold == -INFINITY) {
+        hipLaunchKernelGGL((attention_kernel<true, false, kPrefillTile, true>), grid,
+                           dim3(kPrefillRows / kMatrix * kWave), 0, stream, args);
+    } else if (args.query_heads / args.kv_heads > 4 && (stats || args.prefill_log_threshold != -INFINITY)) {
         if (stats) {
             hipLaunchKernelGGL((attention_kernel<true, true, kPrefillTile, false, 0, kMatrix>), grid,
                                dim3(kPrefillRows / kMatrix * kWave), 0, stream, args);
