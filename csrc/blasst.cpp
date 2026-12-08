@@ -167,8 +167,10 @@ __global__ void pack_prefill(Attention args) {
     for (int slice = 0; slice < Tile * kDim / width / threads; ++slice) {
         const int chunk = slice * threads + threadIdx.x;
         const int lane = chunk % kWave;
-        const int block = chunk / kWave / dimensions;
-        const int d = (chunk / kWave) % dimensions;
+        constexpr int key_blocks = Tile / kMatrix;
+        const int fragment = chunk / kWave;
+        const int block = Values ? fragment / dimensions : fragment % key_blocks;
+        const int d = Values ? fragment % dimensions : fragment / key_blocks;
         Packed value;
         if constexpr (Values) {
             const int key = block * kMatrix + (lane / kMatrix) * width;
@@ -356,9 +358,6 @@ void attention_kernel(Attention args) {
             }
             __syncthreads();
         }
-        if constexpr (Causal && Dense) {
-            stage_packed_tile<waves * kWave, Tile>(value_tile, args.packed_values + packed_offset);
-        }
         Fragment score[tile_size / kMatrix] = {};
         #pragma unroll
         for (int d = 0; d < kDim / kMatrix; ++d) {
@@ -366,7 +365,7 @@ void attention_kernel(Attention args) {
             for (int key_block = 0; key_block < tile_size / kMatrix; ++key_block) {
                 Packed key_fragment;
                 if constexpr (Causal) {
-                    key_fragment = load4_aligned(&kv_tile[0][0] + ((key_block * (kDim / kMatrix) + d) * kWave + lane) * 4);
+                    key_fragment = load4_aligned(&kv_tile[0][0] + ((d * (tile_size / kMatrix) + key_block) * kWave + lane) * 4);
                 } else {
                     key_fragment = keys[key_block][d];
                 }
@@ -390,11 +389,11 @@ void attention_kernel(Attention args) {
                     float best = -INFINITY;
                     #pragma unroll
                     for (int key_block = 0; key_block < tile_size / kMatrix; ++key_block) {
-                        const float x = score[key_block][row] * args.scale;
+                        const float x = score[key_block][row] * (Causal && Dense ? 1.f : args.scale);
                         score[key_block][row] = x;
                         best = fmaxf(best, x);
                     }
-                    tile_max[row] = row_max(best);
+                    tile_max[row] = Causal && Dense ? best : row_max(best);
                     keep |= tile_max[row] != -INFINITY &&
                             (threshold == -INFINITY || tile_max[row] - maximum[row] >= threshold);
                 }
@@ -411,17 +410,36 @@ void attention_kernel(Attention args) {
                     float x = -INFINITY;
                     if (full_tile || (query_row < q_count && key < key_count &&
                         (!Causal || token_first + key <= q_first + query_row))) {
-                        x = score[key_block][row] * args.scale;
+                        x = score[key_block][row] * (Causal && Dense ? 1.f : args.scale);
                     }
                     score[key_block][row] = x;
                     best = fmaxf(best, x);
                 }
-                tile_max[row] = row_max(best);
+                tile_max[row] = Causal && Dense ? best : row_max(best);
                 // A skipped tile cannot raise any row's maximum. A seed sets the
                 // scale for later tiles but contributes no probability or output.
                 if (seed_only) maximum[row] = tile_max[row];
                 keep |= tile_max[row] != -INFINITY &&
                         (threshold == -INFINITY || tile_max[row] - maximum[row] >= threshold);
+            }
+        }
+        bool rescale_wave = false;
+        if constexpr (Causal && Dense) {
+            // Leave an exponent margin above the current maximum so the
+            // shared base can be reused without making a probability exceed one.
+            bool rebase = false;
+            #pragma unroll
+            for (int row = 0; row < 4; ++row) {
+                rebase |= tile_max[row] * args.scale > maximum[row];
+            }
+            rescale_wave = __any(rebase);
+            if (rescale_wave) {
+                #pragma unroll
+                for (int row = 0; row < 4; ++row) {
+                    tile_max[row] = row_max(tile_max[row]) * args.scale + 8.f;
+                }
+            } else {
+                tile_max = maximum;
             }
         }
         if (seed_only) {
@@ -467,6 +485,9 @@ void attention_kernel(Attention args) {
         if constexpr (!Causal) {
             stage_kv<waves * kWave, tile_size>(value_tile, args.v, args.v_layout, page, key_start, kv_head, key_count);
         }
+        if constexpr (Causal && Dense) {
+            stage_packed_tile<waves * kWave, Tile>(value_tile, args.packed_values + packed_offset);
+        }
         if (keep_group) {
             Fragment rescale;
             bool changed = false;
@@ -483,15 +504,19 @@ void attention_kernel(Attention args) {
                 #pragma unroll
                 for (int key_block = 0; key_block < tile_size / kMatrix; ++key_block) {
                     const float x = score[key_block][row];
-                    const float p = Causal ? __builtin_amdgcn_exp2f(x - exp_base)
+                    const float p = Causal
+                        ? __builtin_amdgcn_exp2f(Dense ? fmaf(x, args.scale, -exp_base) : x - exp_base)
                         : (x != -INFINITY ? __builtin_amdgcn_exp2f(x - next) : 0.f);
                     sum += p;
-                    weights[wave][row_first + row][key_block * kMatrix + col] = to_bf16(p);
+                    // For nonnegative probabilities, round to nearest, with ties upward.
+                    const Word probability = Causal && Dense
+                        ? static_cast<Word>((__float_as_uint(p) + 0x8000u) >> 16) : to_bf16(p);
+                    weights[wave][row_first + row][key_block * kMatrix + col] = probability;
                 }
                 denominator[row] = fmaf(denominator[row], alpha, sum);
                 maximum[row] = next;
             }
-            if (__any(changed)) {
+            if (Causal && Dense ? rescale_wave : __any(changed)) {
                 #pragma unroll
                 for (int d = 0; d < kDim / kMatrix; ++d) output[d] *= rescale;
             }
@@ -724,7 +749,7 @@ Tensor blasst_prefill(const Tensor& q, const Tensor& k, const Tensor& v, double 
     check_launch();
     hipLaunchKernelGGL((pack_prefill<kPrefillTile, true>), pack_grid, dim3(256), 0, stream, args);
     check_launch();
-    if (!stats && args.prefill_log_threshold == -INFINITY) {
+    if (!stats && std::isfinite(args.scale) && args.scale > 0.f && args.prefill_log_threshold == -INFINITY) {
         hipLaunchKernelGGL((attention_kernel<true, false, kPrefillTile, true>), grid,
                            dim3(kPrefillRows / kMatrix * kWave), 0, stream, args);
     } else if (args.query_heads / args.kv_heads > 4 && (stats || args.prefill_log_threshold != -INFINITY)) {
