@@ -383,27 +383,46 @@ void attention_kernel(Attention args) {
             && (!Causal || token_first + tile_size <= q_first);
         Fragment tile_max;
         bool keep = false;
-        #pragma unroll
-        for (int row = 0; row < 4; ++row) {
-            const int query_row = row_first + row;
-            float best = -INFINITY;
-            #pragma unroll
-            for (int key_block = 0; key_block < tile_size / kMatrix; ++key_block) {
-                const int key = key_block * kMatrix + col;
-                float x = -INFINITY;
-                if (full_tile || (query_row < q_count && key < key_count &&
-                    (!Causal || token_first + key <= q_first + query_row))) {
-                    x = score[key_block][row] * args.scale;
+        if constexpr (Causal) {
+            if (full_tile) {
+                #pragma unroll
+                for (int row = 0; row < 4; ++row) {
+                    float best = -INFINITY;
+                    #pragma unroll
+                    for (int key_block = 0; key_block < tile_size / kMatrix; ++key_block) {
+                        const float x = score[key_block][row] * args.scale;
+                        score[key_block][row] = x;
+                        best = fmaxf(best, x);
+                    }
+                    tile_max[row] = row_max(best);
+                    keep |= tile_max[row] != -INFINITY &&
+                            (threshold == -INFINITY || tile_max[row] - maximum[row] >= threshold);
                 }
-                score[key_block][row] = x;
-                best = fmaxf(best, x);
             }
-            tile_max[row] = row_max(best);
-            // A skipped tile cannot raise any row's maximum. A seed sets the
-            // scale for later tiles but contributes no probability or output.
-            if (seed_only) maximum[row] = tile_max[row];
-            keep |= tile_max[row] != -INFINITY &&
-                    (threshold == -INFINITY || tile_max[row] - maximum[row] >= threshold);
+        }
+        if (!Causal || !full_tile) {
+            #pragma unroll
+            for (int row = 0; row < 4; ++row) {
+                const int query_row = row_first + row;
+                float best = -INFINITY;
+                #pragma unroll
+                for (int key_block = 0; key_block < tile_size / kMatrix; ++key_block) {
+                    const int key = key_block * kMatrix + col;
+                    float x = -INFINITY;
+                    if (full_tile || (query_row < q_count && key < key_count &&
+                        (!Causal || token_first + key <= q_first + query_row))) {
+                        x = score[key_block][row] * args.scale;
+                    }
+                    score[key_block][row] = x;
+                    best = fmaxf(best, x);
+                }
+                tile_max[row] = row_max(best);
+                // A skipped tile cannot raise any row's maximum. A seed sets the
+                // scale for later tiles but contributes no probability or output.
+                if (seed_only) maximum[row] = tile_max[row];
+                keep |= tile_max[row] != -INFINITY &&
+                        (threshold == -INFINITY || tile_max[row] - maximum[row] >= threshold);
+            }
         }
         if (seed_only) {
             if constexpr (Causal) __syncthreads();
