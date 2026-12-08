@@ -229,6 +229,18 @@ __device__ __forceinline__ void load_decode_keys(
     const Word* first = args.k + args.k_layout.offset(page, token_first % kTile, kv_head);
     const bool aligned_keys = args.k_layout.dim == 1 && (args.k_layout.token % 4) == 0
         && (reinterpret_cast<uintptr_t>(first) & 7u) == 0;
+    if (count == Tile && aligned_keys) {
+        #pragma unroll
+        for (int block = 0; block < Tile / kMatrix; ++block) {
+            const int key = block * kMatrix + col;
+            const Word* row = first + key * args.k_layout.token + row_first;
+            #pragma unroll
+            for (int d = 0; d < kDim / kMatrix; ++d) {
+                fragments[block][d] = load4_aligned(row + d * kMatrix);
+            }
+        }
+        return;
+    }
     #pragma unroll
     for (int block = 0; block < Tile / kMatrix; ++block) {
         const int key = block * kMatrix + col;
