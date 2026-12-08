@@ -270,7 +270,9 @@ void attention_kernel(Attention args) {
     const int q_head = Causal ? blockIdx.x : blockIdx.x * group_rows;
     const int kv_head = GroupRows != 0 ? blockIdx.x : q_head / group_size;
     const int length = Causal ? args.length : args.lengths[b * args.length_stride];
-    const int query_block = static_cast<int>(blockIdx.z);
+    // Schedule the longer causal blocks first to shorten the tail of the launch.
+    const int query_block = Causal ? static_cast<int>(gridDim.z - 1 - blockIdx.z)
+                                   : static_cast<int>(blockIdx.z);
     const int q_first = Causal ? query_block * kPrefillRows + wave * kMatrix : 0;
     const int q_count = Causal ? max(0, min(kMatrix, length - q_first)) : group_rows;
     const int split = Causal ? 0 : query_block;
