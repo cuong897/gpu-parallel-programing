@@ -269,7 +269,7 @@ void attention_kernel(Attention args) {
     alignas(16) __shared__ Word prefill_values[Causal ? tile_size * kDim : 1];
     Word* value_tile = Causal ? prefill_values : &kv_tile[0][0];
     alignas(8) __shared__ Word weights[waves][kMatrix][tile_size + (Causal ? 4 : 8)];
-    __shared__ int wave_keep[waves];
+    __shared__ unsigned wave_keep_mask;
     const int wave = threadIdx.x / kWave;
     const int lane = threadIdx.x % kWave;
     constexpr int vote_waves = VoteRows / kMatrix;
@@ -341,6 +341,9 @@ void attention_kernel(Attention args) {
             stage_packed_tile<waves * kWave, Tile>(&kv_tile[0][0], args.packed_keys + first_offset);
         }
     }
+    if constexpr (Causal && !Dense) {
+        if (threadIdx.x == 0) wave_keep_mask = 0;
+    }
     for (int loop = tile_first - int(seed); loop < tile_end; ++loop) {
         const bool seed_only = loop < tile_first;
         const int tile = seed_only ? 0 : loop;
@@ -392,7 +395,7 @@ void attention_kernel(Attention args) {
                         score[key_block][row] = x;
                         best = fmaxf(best, x);
                     }
-                    tile_max[row] = Causal && Dense ? best : row_max(best);
+                    tile_max[row] = Dense ? best : row_max(best);
                     keep |= tile_max[row] != -INFINITY &&
                             (threshold == -INFINITY || tile_max[row] - maximum[row] >= threshold);
                 }
@@ -414,7 +417,7 @@ void attention_kernel(Attention args) {
                     score[key_block][row] = x;
                     best = fmaxf(best, x);
                 }
-                tile_max[row] = Causal && Dense ? best : row_max(best);
+                tile_max[row] = Dense ? best : row_max(best);
                 // A skipped tile cannot raise any row's maximum. A seed sets the
                 // scale for later tiles but contributes no probability or output.
                 if (seed_only) maximum[row] = tile_max[row];
@@ -423,19 +426,21 @@ void attention_kernel(Attention args) {
             }
         }
         bool rescale_wave = false;
-        if constexpr (Causal && Dense) {
+        if constexpr (Dense) {
             // Leave an exponent margin above the current maximum so the
             // shared base can be reused without making a probability exceed one.
             bool rebase = false;
             #pragma unroll
             for (int row = 0; row < 4; ++row) {
-                rebase |= tile_max[row] * args.scale > maximum[row];
+                const float scaled = Causal ? tile_max[row] * args.scale : tile_max[row];
+                rebase |= scaled > maximum[row];
             }
             rescale_wave = __any(rebase);
             if (rescale_wave) {
                 #pragma unroll
                 for (int row = 0; row < 4; ++row) {
-                    tile_max[row] = row_max(tile_max[row]) * args.scale + 8.f;
+                    const float reduced = row_max(tile_max[row]);
+                    tile_max[row] = Causal ? reduced * args.scale + 8.f : reduced;
                 }
             } else {
                 tile_max = maximum;
@@ -452,16 +457,12 @@ void attention_kernel(Attention args) {
         if (threshold != -INFINITY) {
             const int keep_wave = __any(keep);
             if constexpr (Causal) {
-                if (lane == 0) wave_keep[wave] = keep_wave;
+                if (lane == 0 && keep_wave) atomicOr(&wave_keep_mask, 1u << wave);
                 __syncthreads();
-                if constexpr (vote_waves == 1) {
-                    keep_group = keep_wave != 0;
-                } else {
-                    keep_group = wave_keep[vote_wave_first] || wave_keep[vote_wave_first + 1];
-                }
-                keep_any = false;
-                #pragma unroll
-                for (int w = 0; w < waves; ++w) keep_any |= wave_keep[w] != 0;
+                const unsigned active = wave_keep_mask;
+                constexpr unsigned group_mask = (1u << vote_waves) - 1u;
+                keep_group = (active & (group_mask << vote_wave_first)) != 0;
+                keep_any = active != 0;
             } else {
                 keep_group = keep_wave;
                 keep_any = keep_group;
@@ -477,7 +478,10 @@ void attention_kernel(Attention args) {
             }
         }
         if (!keep_any) {
-            if constexpr (Causal) __syncthreads();
+            if constexpr (Causal && !Dense) {
+                __syncthreads();
+                if (threadIdx.x == 0) wave_keep_mask = 0;
+            }
             continue;
         }
 
@@ -522,7 +526,7 @@ void attention_kernel(Attention args) {
                 denominator[row] = fmaf(denominator[row], alpha, sum);
                 maximum[row] = next;
             }
-            if (Causal && Dense ? rescale_wave : __any(changed)) {
+            if (Dense ? rescale_wave : __any(changed)) {
                 #pragma unroll
                 for (int d = 0; d < kDim / kMatrix; ++d) output[d] *= rescale;
             }
@@ -531,6 +535,9 @@ void attention_kernel(Attention args) {
             stage_packed_tile<waves * kWave, Tile>(value_tile, args.packed_values + packed_offset);
         }
         __syncthreads();
+        if constexpr (Causal && !Dense) {
+            if (threadIdx.x == 0 && threshold != -INFINITY) wave_keep_mask = 0;
+        }
         if constexpr (Causal && Dense) {
             if (loop + 1 < tile_end) {
                 stage_packed_tile<waves * kWave, Tile>(&kv_tile[0][0],
@@ -711,7 +718,16 @@ Tensor blasst_decode(const Tensor& q, const Tensor& k, const Tensor& v, const Te
     }
     const dim3 grid(groups, q.size(0), args.splits);
     const auto stream = current_stream();
-    if (!stats && args.query_heads / args.kv_heads == kMatrix) {
+    // With enough KV groups to fill the GPU, a shorter tile lowers register pressure.
+    const bool narrow_dense = !stats && threshold == 0 && q.size(0) * args.kv_heads >= 256;
+    if (narrow_dense) {
+        if (args.query_heads / args.kv_heads == kMatrix) {
+            hipLaunchKernelGGL((attention_kernel<false, false, kMatrix, true, kMatrix>),
+                               grid, dim3(kWave), 0, stream, args);
+        } else {
+            hipLaunchKernelGGL((attention_kernel<false, false, kMatrix, true>), grid, dim3(kWave), 0, stream, args);
+        }
+    } else if (!stats && args.query_heads / args.kv_heads == kMatrix) {
         if (threshold == 0) {
             hipLaunchKernelGGL((attention_kernel<false, false, kDecodeTile, true, kMatrix>),
                                grid, dim3(kWave), 0, stream, args);
